@@ -1056,6 +1056,7 @@ private:
 		std::wstring face;
 		bool bold = false, italic = false;
 		COLORREF color = 0;
+		COLORREF bg = RGB(255, 255, 255); // what the page looks like behind the text (see backgroundBehind)
 	};
 	void beginInlineEdit(int page, PageRectPt rectPt, const std::string& utf8,
 		const InlineEditOptions& opts, std::function<void(const std::string&, bool committed)> onDone);
@@ -1108,6 +1109,7 @@ private:
 	int textRunAt(int page, float px, float py);   // index into runsForPage, or -1
 	void updateEditTextHover(int mx, int my);
 	void beginPdfTextEdit(int page, int runIndex, float clickX); // caret lands where clicked
+	COLORREF backgroundBehind(int page, const PageRectPt& r);
 	const std::vector<AnnotInfo>& annotsForPage(int page);
 	const std::vector<LinkInfo>& linksForPage(int page);
 	// Detect plain-text URLs/emails in a page's text and turn them into links
@@ -1167,6 +1169,7 @@ private:
 	std::wstring inlinePdfFace_;
 	bool inlinePdfBold_ = false, inlinePdfItalic_ = false;
 	COLORREF inlinePdfColor_ = 0;
+	COLORREF inlinePdfBg_ = RGB(255, 255, 255);
 	bool inlineAutoExitSelect_ = false;
 	int inlineExistingAnnotIndex_ = -1;
 	int inlineWidgetIndex_ = -1; // >=0 while inlineIsWidget_ -- which widget, for Tab navigation
@@ -3192,6 +3195,51 @@ void CanvasView::updateEditTextHover(int mx, int my)
 	if (mx >= 0) SetCursor(LoadCursor(nullptr, idx >= 0 ? IDC_IBEAM : IDC_ARROW));
 }
 
+// The colour the page shows behind `r` -- the most common of eight points
+// just inside its edges (corners and edge midpoints, which sit beside the
+// text rather than on it), so a table cell's fill wins over a stray glyph or
+// border line. White if nothing can be sampled.
+COLORREF CanvasView::backgroundBehind(int page, const PageRectPt& r)
+{
+	const COLORREF fallback = RGB(255, 255, 255);
+	if (!doc_) return fallback;
+	float sc = effScale();
+	int fw = 0, fh = 0;
+	pagePixelSize(page, fw, fh);
+	int x0 = std::clamp(static_cast<int>(r.x0 * sc), 0, fw), y0 = std::clamp(static_cast<int>(r.y0 * sc), 0, fh);
+	int x1 = std::clamp(static_cast<int>(r.x1 * sc), 0, fw), y1 = std::clamp(static_cast<int>(r.y1 * sc), 0, fh);
+	PageBitmap bmp = doc_->renderRegion(page, sc, viewRotation_, x0, y0, std::max(x1, x0 + 1), std::max(y1, y0 + 1));
+	if (!bmp.hbmp || bmp.width < 1 || bmp.height < 1) return fallback;
+	HDC screen = GetDC(nullptr);
+	HDC dc = CreateCompatibleDC(screen);
+	HGDIOBJ old = SelectObject(dc, bmp.hbmp);
+	int w = bmp.width - 1, h = bmp.height - 1;
+	auto in = [](int v, int hi) { return std::clamp(v, 0, hi); };
+	const POINT pts[8] = {
+		{ in(1, w), in(1, h) }, { w / 2, in(1, h) }, { in(w - 1, w), in(1, h) },
+		{ in(1, w), h / 2 }, { in(w - 1, w), h / 2 },
+		{ in(1, w), in(h - 1, h) }, { w / 2, in(h - 1, h) }, { in(w - 1, w), in(h - 1, h) },
+	};
+	COLORREF seen[8];
+	int votes[8] = {};
+	int n = 0;
+	for (const POINT& p : pts) {
+		COLORREF c = GetPixel(dc, p.x, p.y);
+		if (c == CLR_INVALID) continue;
+		int i = 0;
+		while (i < n && seen[i] != c) ++i;
+		if (i == n) { seen[n] = c; ++n; }
+		++votes[i];
+	}
+	SelectObject(dc, old);
+	DeleteDC(dc);
+	ReleaseDC(nullptr, screen);
+	if (n == 0) return fallback;
+	int best = 0;
+	for (int i = 1; i < n; ++i) if (votes[i] > votes[best]) best = i;
+	return seen[best];
+}
+
 void CanvasView::beginPdfTextEdit(int page, int runIndex, float clickX)
 {
 	const auto& runs = runsForPage(page);
@@ -3224,6 +3272,7 @@ void CanvasView::beginPdfTextEdit(int page, int runIndex, float clickX)
 	opts.bold = run.bold;
 	opts.italic = run.italic;
 	opts.color = run.color;
+	opts.bg = backgroundBehind(page, r);
 	beginInlineEdit(page, r, WideToUtf8(run.text), opts,
 		[this, page, run](const std::string& text, bool committed) {
 			if (!committed) return;
@@ -4038,6 +4087,13 @@ void CanvasView::beginInlineEdit(int page, PageRectPt rectPt, const std::string&
 	inlinePdfBold_ = opts.bold;
 	inlinePdfItalic_ = opts.italic;
 	inlinePdfColor_ = opts.color;
+	inlinePdfBg_ = opts.bg;
+	if (inlinePdfText_) {
+		// Solid, in the page's own colour behind the text: it hides the old text
+		// underneath while keeping light-on-dark headers readable.
+		if (inlineBgBrush_) DeleteObject(inlineBgBrush_);
+		inlineBgBrush_ = CreateSolidBrush(opts.bg);
+	}
 
 	if (inlineShowPopup_ || inlinePdfText_) {
 		updateInlineEditFont(); // reflect the actual point size (and, for page text, its face)
@@ -5367,11 +5423,13 @@ LRESULT CALLBACK CanvasView::Proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 		break;
 	case WM_CTLCOLOREDIT:
 		if (self->inlineEdit_ && reinterpret_cast<HWND>(lp) == self->inlineEdit_ && self->inlinePdfText_) {
-			// Opaque white over the original text, in that text's colour: the
-			// box shows only what the line will read once applied.
+			// Opaque, in the page's own background colour, over the original
+			// text, and in that text's colour: the box shows only what the line
+			// will read once applied (white-on-dark headers included).
 			HDC dc = reinterpret_cast<HDC>(wp);
 			SetTextColor(dc, self->inlinePdfColor_);
-			SetBkColor(dc, RGB(255, 255, 255));
+			SetBkColor(dc, self->inlinePdfBg_);
+			if (self->inlineBgBrush_) return reinterpret_cast<LRESULT>(self->inlineBgBrush_);
 			static HBRUSH white = CreateSolidBrush(RGB(255, 255, 255));
 			return reinterpret_cast<LRESULT>(white);
 		}

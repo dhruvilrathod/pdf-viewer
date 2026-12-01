@@ -59,6 +59,14 @@ struct TextGlyph {
 	float x = 0, y = 0;       // baseline origin
 	float endX = 0, endY = 0; // baseline point at the end of its advance
 	bool synthetic = false;
+	// How this glyph is painted, so replacement text can match it. Fill +
+	// stroke (render mode 2) is how many producers fake a bold face: a heavy
+	// white header over a dark band is just white text with a white outline.
+	unsigned long fill = 0;        // COLORREF
+	bool filled = true;
+	bool stroked = false;
+	unsigned long strokeColor = 0; // COLORREF; meaningful when stroked
+	float strokeWidth = 0;         // page-space points; meaningful when stroked
 };
 
 // A stretch of page-content text on one baseline in one font/size/colour --

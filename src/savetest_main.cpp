@@ -4,7 +4,11 @@
 #include <cstdio>
 #include <string>
 #include <vector>
+#include <map>
 #include <cmath>
+extern "C" {
+#include <mupdf/pdf.h>
+}
 #include "pdf_document.h"
 #include "webview_convert.h"
 #include "signature.h"
@@ -963,6 +967,57 @@ int wmain(int argc, wchar_t** argv)
 		return failures == 0 ? 0 : 1;
 	}
 
+	// --dumpcontent mode: prints page 0's decoded content stream(s) to stdout
+	// (argv[4] = "tail:N" prints only the last N bytes).
+	if (argc > 3 && wcscmp(argv[3], L"--dumpcontent") == 0) {
+		fz_context* ctx = fz_new_context(nullptr, nullptr, FZ_STORE_DEFAULT);
+		fz_register_document_handlers(ctx);
+		std::string up = ToUtf8(input);
+		fz_try(ctx) {
+			pdf_document* pdf = pdf_open_document(ctx, up.c_str());
+			int pageNo = (argc > 5) ? _wtoi(argv[5]) : 0;
+			pdf_obj* page = pdf_lookup_page_obj(ctx, pdf, pageNo);
+			pdf_obj* c = pdf_dict_get(ctx, page, PDF_NAME(Contents));
+			int n = pdf_is_array(ctx, c) ? pdf_array_len(ctx, c) : 1;
+			size_t tail = (argc > 4 && wcsncmp(argv[4], L"tail:", 5) == 0) ? static_cast<size_t>(_wtoi(argv[4] + 5)) : 0;
+			for (int i = 0; i < n; ++i) {
+				pdf_obj* s = pdf_is_array(ctx, c) ? pdf_array_get(ctx, c, i) : c;
+				fz_buffer* b = pdf_load_stream(ctx, s);
+				unsigned char* d = nullptr;
+				size_t len = fz_buffer_storage(ctx, b, &d);
+				std::printf("%%%% stream %d of %d (obj %d), %zu bytes\n", i + 1, n, pdf_to_num(ctx, s), len);
+				size_t from = (tail && len > tail) ? len - tail : 0;
+				std::fwrite(d + from, 1, len - from, stdout);
+				std::printf("\n");
+				fz_drop_buffer(ctx, b);
+			}
+			pdf_drop_document(ctx, pdf);
+		}
+		fz_catch(ctx) { std::printf("FAILED: %s\n", fz_caught_message(ctx)); }
+		fz_drop_context(ctx);
+		return 0;
+	}
+
+	// --dumpruns mode: prints every text run on page 0 whose text contains
+	// argv[4] (or all of them if it is "*"), glyph by glyph, to show how a line
+	// is actually stored (positions, advances, inferred spaces).
+	if (argc > 4 && wcscmp(argv[3], L"--dumpruns") == 0) {
+		PdfDocument doc; std::string e; bool npw = false;
+		if (!doc.open(input, e, npw)) { std::printf("open FAILED: %s\n", e.c_str()); return 2; }
+		int dumpPage = (argc > 5) ? _wtoi(argv[5]) : 0;
+		for (const TextRun& r : doc.textRuns(dumpPage)) {
+			if (wcscmp(argv[4], L"*") != 0 && r.text.find(argv[4]) == std::wstring::npos) continue;
+			std::wprintf(L"RUN \"%ls\"  font=%hs size=%.2f bbox=(%.1f,%.1f)-(%.1f,%.1f)\n", r.text.c_str(), r.fontName.c_str(),
+				r.size, r.bbox.x0, r.bbox.y0, r.bbox.x1, r.bbox.y1);
+			for (size_t i = 0; i < r.glyphs.size(); ++i) {
+				const TextGlyph& g = r.glyphs[i];
+				std::wprintf(L"   %2zu '%lc' U+%04X  x=%.2f..%.2f y=%.2f%ls\n", i, g.unicode > 32 ? static_cast<wchar_t>(g.unicode) : L'_',
+					g.unicode, g.x, g.endX, g.y, g.synthetic ? L"  (inferred space)" : L"");
+			}
+		}
+		return 0;
+	}
+
 	// --edittexttest mode: Edit Text, headlessly. argv[4..] are find/replace
 	// pairs; each finds the first page-content run containing `find` and
 	// rewrites it with `find` -> `replace`. Asserts the new text reads back,
@@ -985,6 +1040,7 @@ int wmain(int argc, wchar_t** argv)
 		int failures = 0, page = -1;
 		std::vector<std::wstring> expected;
 		std::vector<std::string> editedKeys;
+		std::map<std::string, std::pair<size_t, TextGlyph>> expStyle; // run key -> (first changed index, style to match)
 		std::vector<TextRun> before;
 		for (int a = 4; a + 1 < argc; a += 2) {
 			std::wstring find = argv[a], repl = argv[a + 1];
@@ -1010,6 +1066,13 @@ int wmain(int argc, wchar_t** argv)
 					expected.erase(std::remove(expected.begin(), expected.end(), old), expected.end());
 					expected.push_back(trimmed);
 					editedKeys.push_back(runKey(r));
+					// The style replacement text must take: that of the character
+					// before the first change (the engine's own rule).
+					size_t kk = 0;
+					while (kk < r.text.size() && kk < nt.size() && r.text[kk] == nt[kk]) ++kk;
+					size_t si = 0;
+					if (kk > 0) { si = std::min(kk, r.glyphs.size()) - 1; while (si > 0 && r.glyphs[si].synthetic) --si; }
+					expStyle[runKey(r)] = { kk, r.glyphs[si] };
 					done = true;
 					break;
 				}
@@ -1061,6 +1124,41 @@ int wmain(int argc, wchar_t** argv)
 					std::wprintf(L"  [%hs] ink check \"%ls\": %ls%ls\n", stage, t.c_str(),
 						blanks.empty() ? L"every character drawn" : L"BLANK GLYPHS: ", blanks.c_str());
 					if (!blanks.empty()) ++failures;
+					// A glyph must not be drawn on top of the one before it. A font
+					// that records no width for a character makes that character
+					// advance 0, so its neighbour lands on it: every glyph is
+					// "drawn" and reads back right, but the line is a smear.
+					std::wstring stacked;
+					for (size_t i = 0; i + 1 < r.glyphs.size(); ++i) {
+						const TextGlyph& a = r.glyphs[i];
+						const TextGlyph& b = r.glyphs[i + 1];
+						if (a.synthetic || b.synthetic || a.unicode == ' ' || b.unicode == ' ') continue;
+						float along = (b.x - a.endX) * r.dir.x + (b.y - a.endY) * r.dir.y;
+						if (along < -0.25f * r.size) stacked.push_back(static_cast<wchar_t>(a.unicode));
+					}
+					std::wprintf(L"  [%hs] overlap check \"%ls\": %ls%ls\n", stage, t.c_str(),
+						stacked.empty() ? L"no glyph drawn on top of another" : L"GLYPHS DRAWN OVER THEIR NEIGHBOUR: ", stacked.c_str());
+					if (!stacked.empty()) ++failures;
+					// The new text must be painted like the text it sits in: same fill,
+					// and the same outline if it has one. A heavy fill+stroke header
+					// re-typed as plain thin text reads back right, draws, and doesn't
+					// overlap -- and is still wrong.
+					auto es = expStyle.find(std::to_string(static_cast<int>(r.glyphs[0].x)) + "," + std::to_string(static_cast<int>(r.glyphs[0].y)));
+					if (es != expStyle.end()) {
+						const TextGlyph& want = es->second.second;
+						std::wstring wrong;
+						for (size_t i = es->second.first; i < r.glyphs.size(); ++i) {
+							const TextGlyph& g = r.glyphs[i];
+							if (g.synthetic || g.unicode == ' ') continue;
+							bool same = g.stroked == want.stroked && g.fill == want.fill &&
+								(!want.stroked || (g.strokeColor == want.strokeColor && std::fabs(g.strokeWidth - want.strokeWidth) < 0.05f));
+							if (!same) wrong.push_back(static_cast<wchar_t>(g.unicode));
+						}
+						std::wprintf(L"  [%hs] style check \"%ls\" (%ls, stroke w=%.2f): %ls%ls\n", stage, t.c_str(),
+							want.stroked ? L"fill+stroke" : L"plain", want.stroked ? want.strokeWidth : 0.0f,
+							wrong.empty() ? L"new text painted like the original" : L"WRONG STYLE: ", wrong.c_str());
+						if (!wrong.empty()) ++failures;
+					}
 				}
 				SelectObject(hdc, old);
 				DeleteDC(hdc);

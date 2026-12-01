@@ -3601,9 +3601,22 @@ fz_stext_page* contentOnlyStext(fz_context* ctx, fz_page* pg)
 }
 
 // Where a character's advance ends, as a point on its baseline.
-fz_point baselineEnd(const fz_stext_char* ch, fz_point dir)
+fz_point baselineEnd(fz_context* ctx, const fz_stext_char* ch, fz_point dir)
 {
 	float t = (ch->quad.lr.x - ch->origin.x) * dir.x + (ch->quad.lr.y - ch->origin.y) * dir.y;
+	// A glyph whose font records no width for it (see reverseFontEncoding) has a
+	// zero-width quad even though its outline is drawn and the next glyph sits
+	// on top of it. Use the glyph's own width so positions derived from "where
+	// this character ends" -- the gap test, and where an edit continues from --
+	// are right. Marks and other legitimately zero-width characters have a zero
+	// font advance too, so they are left alone.
+	if (t < 0.02f * ch->size && ch->c > ' ' && ch->font) {
+		int gid = fz_encode_character(ctx, ch->font, ch->c);
+		if (gid > 0) {
+			float adv = fz_advance_glyph(ctx, ch->font, gid, 0) * ch->size;
+			if (adv > t) t = adv;
+		}
+	}
 	return fz_make_point(ch->origin.x + dir.x * t, ch->origin.y + dir.y * t);
 }
 
@@ -3612,6 +3625,102 @@ std::string stripSubsetTag(const char* name)
 	std::string n = name ? name : "";
 	if (n.size() > 7 && n[6] == '+') n = n.substr(7);
 	return n;
+}
+
+// --- Painted style per glyph -------------------------------------------------
+// The structured-text device cannot say whether a glyph is stroked: for fill +
+// stroke text (render mode 2) the renderer makes a fill call then a stroke call
+// on the same text, and it drops the second one unless COLLECT_STYLES is on
+// (which also changes how text is extracted). So a small device of our own
+// sees both calls and records, per glyph origin, whether it was filled and/or
+// stroked, and the stroke colour and width.
+struct GlyphStyle { float x, y; bool filled, stroked; unsigned long strokeColor; float strokeWidth; };
+struct StyleDevice { fz_device base; std::vector<GlyphStyle>* out; };
+
+void styleFillText(fz_context*, fz_device* dev, const fz_text* text, fz_matrix ctm, fz_colorspace*,
+	const float*, float, fz_color_params)
+{
+	auto* sd = reinterpret_cast<StyleDevice*>(dev);
+	for (const fz_text_span* sp = text->head; sp; sp = sp->next) {
+		for (int i = 0; i < sp->len; ++i) {
+			fz_point p = fz_transform_point(fz_make_point(sp->items[i].x, sp->items[i].y), ctm);
+			sd->out->push_back({ p.x, p.y, true, false, 0, 0 });
+		}
+	}
+}
+
+void styleStrokeText(fz_context* ctx, fz_device* dev, const fz_text* text, const fz_stroke_state* ss,
+	fz_matrix ctm, fz_colorspace* cs, const float* color, float, fz_color_params cp)
+{
+	auto* sd = reinterpret_cast<StyleDevice*>(dev);
+	float rgb[3] = { 0, 0, 0 };
+	if (cs && color) fz_convert_color(ctx, cs, color, fz_device_rgb(ctx), rgb, nullptr, cp);
+	auto b = [](float v) { return static_cast<int>(std::lround(std::clamp(v, 0.0f, 1.0f) * 255.0f)); };
+	unsigned long col = RGB(b(rgb[0]), b(rgb[1]), b(rgb[2]));
+	// The stroke width is in the text's user space; the ctm carries it to the
+	// page (flip/rotation have |det| 1; a scaling `cm` changes it).
+	float scale = std::sqrt(std::fabs(ctm.a * ctm.d - ctm.b * ctm.c));
+	float w = ss ? ss->linewidth * scale : 0.0f;
+	for (const fz_text_span* sp = text->head; sp; sp = sp->next) {
+		for (int i = 0; i < sp->len; ++i) {
+			fz_point p = fz_transform_point(fz_make_point(sp->items[i].x, sp->items[i].y), ctm);
+			sd->out->push_back({ p.x, p.y, false, true, col, w });
+		}
+	}
+}
+
+std::vector<GlyphStyle> collectGlyphStyles(fz_context* ctx, fz_page* pg)
+{
+	std::vector<GlyphStyle> out;
+	fz_device* dev = nullptr;
+	fz_try(ctx) {
+		StyleDevice* sd = fz_new_derived_device(ctx, StyleDevice);
+		dev = &sd->base;
+		sd->out = &out;
+		dev->fill_text = styleFillText;
+		dev->stroke_text = styleStrokeText;
+		fz_run_page_contents(ctx, pg, dev, fz_identity, nullptr);
+		fz_close_device(ctx, dev);
+	}
+	fz_always(ctx) { fz_drop_device(ctx, dev); }
+	fz_catch(ctx) { out.clear(); } // best effort: runs just keep stext's plain defaults
+	return out;
+}
+
+// Sets filled/stroked and the stroke colour/width on every glyph from the
+// records above (matched by origin, bucketed so a page of text stays cheap).
+void applyGlyphStyles(std::vector<TextRun>& runs, const std::vector<GlyphStyle>& styles)
+{
+	if (styles.empty()) return;
+	auto cell = [](float v) { return static_cast<int>(std::lround(v * 2.0f)); }; // half-point cells
+	auto key = [](int cx, int cy) { return (static_cast<uint64_t>(static_cast<uint32_t>(cx)) << 32) | static_cast<uint32_t>(cy); };
+	std::unordered_map<uint64_t, std::vector<size_t>> grid;
+	for (size_t i = 0; i < styles.size(); ++i) grid[key(cell(styles[i].x), cell(styles[i].y))].push_back(i);
+	for (TextRun& r : runs) {
+		for (TextGlyph& g : r.glyphs) {
+			bool any = false, filled = false, stroked = false;
+			for (int dx = -1; dx <= 1; ++dx) {
+				for (int dy = -1; dy <= 1; ++dy) {
+					auto it = grid.find(key(cell(g.x) + dx, cell(g.y) + dy));
+					if (it == grid.end()) continue;
+					for (size_t i : it->second) {
+						const GlyphStyle& s = styles[i];
+						if (std::fabs(s.x - g.x) > 0.3f || std::fabs(s.y - g.y) > 0.3f) continue;
+						any = true;
+						if (s.filled) filled = true;
+						if (s.stroked) {
+							stroked = true;
+							g.strokeColor = s.strokeColor;
+							g.strokeWidth = s.strokeWidth;
+						}
+					}
+				}
+			}
+			if (!any) continue;
+			g.filled = filled;
+			g.stroked = stroked;
+		}
+	}
 }
 
 // Splits each stext line into runs of one font/size/colour, also breaking at
@@ -3647,7 +3756,7 @@ void buildTextRuns(fz_context* ctx, fz_stext_page* st, std::vector<TextRun>& out
 					bool styleBreak = ch->font != curFont || std::fabs(ch->size - curSize) > 0.05f || ch->argb != curArgb;
 					bool gapBreak = false;
 					if (prevReal) {
-						fz_point e = baselineEnd(prevReal, ln->dir);
+						fz_point e = baselineEnd(ctx, prevReal, ln->dir);
 						float gap = (ch->origin.x - e.x) * ln->dir.x + (ch->origin.y - e.y) * ln->dir.y;
 						gapBreak = gap > 1.5f * ch->size;
 					}
@@ -3668,8 +3777,11 @@ void buildTextRuns(fz_context* ctx, fz_stext_page* st, std::vector<TextRun>& out
 				}
 				TextGlyph g;
 				g.unicode = ch->c;
+				g.fill = RGB((ch->argb >> 16) & 0xFF, (ch->argb >> 8) & 0xFF, ch->argb & 0xFF);
+				g.filled = (ch->flags & FZ_STEXT_FILLED) != 0 || !(ch->flags & FZ_STEXT_STROKED);
+				g.stroked = (ch->flags & FZ_STEXT_STROKED) != 0;
 				g.x = ch->origin.x; g.y = ch->origin.y;
-				fz_point e = baselineEnd(ch, ln->dir);
+				fz_point e = baselineEnd(ctx, ch, ln->dir);
 				g.endX = e.x; g.endY = e.y;
 				g.synthetic = synth;
 				cur.glyphs.push_back(g);
@@ -3858,7 +3970,19 @@ std::unordered_map<int, unsigned> reverseFontEncoding(fz_context* ctx, pdf_font_
 		if (len != 1 || ucs[0] <= 0 || ucs[0] == 0xFFFD || out.count(ucs[0])) continue;
 		int gid = pdf_font_cid_to_gid(ctx, d, cid);
 		if (gid <= 0) continue;
-		if (ucs[0] != ' ' && !glyphHasInk(ctx, d->font, gid)) continue;
+		if (ucs[0] != ' ') {
+			if (!glyphHasInk(ctx, d->font, gid)) continue;
+			// The advance the PDF itself records for this code is what every
+			// viewer uses to space the NEXT glyph. A font can carry the outline
+			// yet list no width for it (a producer only fills /Widths for the
+			// characters it actually used: here, no capital W), which makes it
+			// advance 0 so the following letter is drawn on top of it. Only
+			// reuse a glyph with a sane recorded width.
+			float recorded = pdf_lookup_hmtx(ctx, d, cid).w / 1000.0f;
+			if (recorded <= 0.0f) continue;
+			float program = fz_advance_glyph(ctx, d->font, gid, 0);
+			if (program > 0.05f && std::fabs(recorded - program) > 0.3f * program) continue;
+		}
 		out[ucs[0]] = code;
 	}
 	return out;
@@ -3877,6 +4001,7 @@ std::vector<TextRun> PdfDocument::textRuns(int page)
 		pg = fz_load_page(ctx_, doc_, page);
 		st = contentOnlyStext(ctx_, pg);
 		buildTextRuns(ctx_, st, out);
+		applyGlyphStyles(out, collectGlyphStyles(ctx_, pg));
 		mergeAdjacentRuns(out);
 	}
 	fz_always(ctx_) {
@@ -4105,16 +4230,46 @@ bool PdfDocument::replaceTextRun(int page, const TextRun& run, const std::wstrin
 			fz_point o = run.glyphs.empty() ? fz_make_point(0, 0)
 				: (k < run.glyphs.size() ? fz_make_point(run.glyphs[k].x, run.glyphs[k].y)
 					: fz_make_point(run.glyphs.back().endX, run.glyphs.back().endY));
+			// New text must not start underneath what is kept before it. When the
+			// next glyph's origin lies well before the end of the last kept one
+			// (a zero-width glyph in the file, whose neighbours were drawn on top
+			// of it), continue from that glyph's real end instead.
+			if (k > 0 && k < run.glyphs.size()) {
+				size_t pj = k;
+				while (pj > 0 && run.glyphs[pj - 1].synthetic) --pj;
+				if (pj > 0) {
+					const TextGlyph& pg = run.glyphs[pj - 1];
+					float along = (o.x - pg.endX) * run.dir.x + (o.y - pg.endY) * run.dir.y;
+					if (along < -0.2f * run.size) o = fz_make_point(pg.endX, pg.endY);
+				}
+			}
 			o = fz_transform_point(o, toPdf);
 			fz_point d = fz_transform_vector(fz_make_point(run.dir.x, run.dir.y), toPdf);
 			float dl = std::sqrt(d.x * d.x + d.y * d.y);
 			if (dl < 1e-6f) { d = fz_make_point(1, 0); dl = 1; }
 			d.x /= dl; d.y /= dl;
-			float r = GetRValue(run.color) / 255.0f, gr = GetGValue(run.color) / 255.0f, bl = GetBValue(run.color) / 255.0f;
+			// Paint like the character just before the edit point (what a word
+			// processor does with typed text), or the first one if the edit
+			// starts the line -- not the run's first glyph, so a line already
+			// mixed by an earlier edit is repaired rather than copied.
+			size_t si = 0;
+			if (k > 0) { si = std::min(k, run.glyphs.size()) - 1; while (si > 0 && run.glyphs[si].synthetic) --si; }
+			const TextGlyph& style = run.glyphs[si];
+			unsigned long fillCol = style.fill;
+			float r = GetRValue(fillCol) / 255.0f, gr = GetGValue(fillCol) / 255.0f, bl = GetBValue(fillCol) / 255.0f;
 
-			cs = fz_new_buffer(ctx_, 128);
-			fz_append_printf(ctx_, cs, "q BT /%s %g Tf %g %g %g rg %g %g %g %g %g %g Tm [",
-				resName.c_str(), run.size, r, gr, bl, d.x, d.y, -d.y, d.x, o.x, o.y);
+			cs = fz_new_buffer(ctx_, 160);
+			// Stroke state is a graphics-state setting, so it goes before BT.
+			if (style.stroked) {
+				fz_append_printf(ctx_, cs, "q %g %g %g rg %g %g %g RG %g w BT /%s %g Tf %d Tr %g %g %g %g %g %g Tm [",
+					r, gr, bl,
+					GetRValue(style.strokeColor) / 255.0f, GetGValue(style.strokeColor) / 255.0f, GetBValue(style.strokeColor) / 255.0f,
+					style.strokeWidth, resName.c_str(), run.size, style.filled ? 2 : 1,
+					d.x, d.y, -d.y, d.x, o.x, o.y);
+			} else {
+				fz_append_printf(ctx_, cs, "q BT /%s %g Tf %g %g %g rg %g %g %g %g %g %g Tm [",
+					resName.c_str(), run.size, r, gr, bl, d.x, d.y, -d.y, d.x, o.x, o.y);
+			}
 			bool inStr = false;
 			for (size_t i = 0; i < emit.size(); ++i) {
 				if (asGap[i]) {
