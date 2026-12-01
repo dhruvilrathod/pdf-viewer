@@ -1601,7 +1601,9 @@ private:
 	int popupUnderButton(int buttonId, HMENU menu);
 	void chooseWidth();
 	void chooseOpacity();
-	void saveDocument(bool saveAs);
+	// autoCopySuffix (with saveAs): skip the dialog and save "<name><suffix>.pdf"
+	// in the original's folder, never overwriting an existing file.
+	void saveDocument(bool saveAs, const wchar_t* autoCopySuffix = nullptr);
 	void syncOcrButton(); // mirrors the active tab's OCR on/off state onto the toolbar toggle
 	void updateTitle();
 	void updateStatusPath();          // right-hand status bar part: current tab's full file path
@@ -1655,7 +1657,10 @@ private:
 	bool promptSaveAllIfDirty(); // save-guard across every tab; false = user cancelled
 
 	// Shared operation-result bar (see opResultVisible_'s comment).
-	void showOpResultBar(bool show);
+	// copySuffix: when set (Flatten), "Save a Copy" writes "<name><suffix>.pdf"
+	// beside the original without asking, instead of opening a Save As dialog.
+	void showOpResultBar(bool show, const wchar_t* copySuffix = nullptr);
+	std::wstring opResultCopySuffix_;
 
 	// Tools popup menu + one-shot document operations.
 	void showToolsMenu();
@@ -8067,13 +8072,21 @@ void FrameWindow::onUpdateResult(const updater::UpdateInfo& info, bool manual)
 	// Canceled: nothing to do.
 }
 
-void FrameWindow::showOpResultBar(bool show)
+void FrameWindow::showOpResultBar(bool show, const wchar_t* copySuffix)
 {
 	opResultVisible_ = show;
 	int sw = show ? SW_SHOW : SW_HIDE;
 	for (HWND h : { opResultLabel_, opResultSave_, opResultSaveAs_, opResultClose_ })
 		ShowWindow(h, sw);
-	if (show) SetWindowTextW(opResultLabel_, L"Done. Save changes to the original file, or save a copy?");
+	if (show) {
+		// Only a document that already has a file can have a copy "beside" it.
+		const bool beside = copySuffix && !tabs_.empty() && !tabs_[activeTab_]->path.empty();
+		opResultCopySuffix_ = beside ? copySuffix : L"";
+		SetWindowTextW(opResultLabel_, beside
+			? L"Done. Save changes to the original file, or save a copy in the same folder?"
+			: L"Done. Save changes to the original file, or save a copy?");
+		SetWindowTextW(opResultSaveAs_, beside ? L"Save a Copy" : L"Save a Copy...");
+	}
 	layout();
 }
 
@@ -10927,7 +10940,10 @@ void FrameWindow::onCommand(int id)
 		updateProtectionBar();
 		break;
 	case IDC_OPRESULT_SAVE: saveDocument(false); showOpResultBar(false); break;
-	case IDC_OPRESULT_SAVEAS: saveDocument(true); showOpResultBar(false); break;
+	case IDC_OPRESULT_SAVEAS:
+		saveDocument(true, opResultCopySuffix_.empty() ? nullptr : opResultCopySuffix_.c_str());
+		showOpResultBar(false);
+		break;
 	case IDC_OPRESULT_CLOSE: showOpResultBar(false); break;
 	case IDC_SPLIT_BUTTON: runSplit(); break;
 	case IDC_SPLIT_CLOSE: showSplitBar(false); break;
@@ -11145,7 +11161,7 @@ void FrameWindow::doFlatten()
 	}
 	if (canvas_) canvas_->refreshAfterSave();
 	if (thumbs_) thumbs_->refreshAfterSave();
-	showOpResultBar(true);
+	showOpResultBar(true, L" (flattened)");
 }
 
 void FrameWindow::doFlattenEdits()
@@ -11161,7 +11177,7 @@ void FrameWindow::doFlattenEdits()
 	}
 	if (canvas_) canvas_->refreshAfterSave();
 	if (thumbs_) thumbs_->refreshAfterSave();
-	showOpResultBar(true);
+	showOpResultBar(true, L" (flattened)");
 }
 
 void FrameWindow::doCompress()
@@ -11308,7 +11324,7 @@ void FrameWindow::syncOcrButton()
 	if (on != now) SendMessageW(toolbar_, TB_CHECKBUTTON, IDM_TOOL_OCR, MAKELPARAM(on, 0));
 }
 
-void FrameWindow::saveDocument(bool saveAs)
+void FrameWindow::saveDocument(bool saveAs, const wchar_t* autoCopySuffix)
 {
 	if (!doc_ || !doc_->isOpen()) return;
 	if (!doc_->isPdf()) {
@@ -11319,7 +11335,17 @@ void FrameWindow::saveDocument(bool saveAs)
 
 	DocTab* at = tabs_[activeTab_].get();
 	std::wstring target = at->path;
-	if (saveAs || at->path.empty()) {
+	if (saveAs && autoCopySuffix && !at->path.empty()) {
+		// "<folder>\<name><suffix>.pdf", or "... (2).pdf" etc. if that exists:
+		// a copy must never overwrite anything, and there's no dialog to ask.
+		const size_t slash = at->path.find_last_of(L"\\/");
+		const size_t dot = at->path.find_last_of(L'.');
+		const size_t stemEnd = (dot != std::wstring::npos && (slash == std::wstring::npos || dot > slash)) ? dot : at->path.size();
+		const std::wstring stem = at->path.substr(0, stemEnd) + autoCopySuffix;
+		target = stem + L".pdf";
+		for (int n = 2; GetFileAttributesW(LongPathW(target).c_str()) != INVALID_FILE_ATTRIBUTES && n < 1000; ++n)
+			target = stem + L" (" + std::to_wstring(n) + L").pdf";
+	} else if (saveAs || at->path.empty()) {
 		wchar_t file[32768] = L"";
 		if (!at->name.empty()) wcscpy_s(file, at->name.c_str());
 		OPENFILENAMEW ofn = {};

@@ -9,6 +9,29 @@
 # Leptonica, cURL, Gumbo, cmark-gfm, ZXing and Brotli as dependencies.
 
 set(MUPDF_DIR ${CMAKE_SOURCE_DIR}/third_party/mupdf)
+
+# ---------------------------------------------------------------------------
+# Local fix to the vendored MuPDF (third_party/mupdf is a plain clone and is
+# not committed, so the fix lives here and is applied at configure time).
+#
+# pdf-op-filter.c, filter_flush(): before showing text drawn in a stroking
+# render mode (Tr 1/2/5/6, e.g. the fill+stroke "fake bold" Word and many
+# exporters use for headings) it flushes the stroke COLOUR but not the stroke
+# STATE, so the line width (and caps/joins/dash) is silently dropped from the
+# rewritten content. The stroked text then falls back to the default 1pt line
+# and every such heading comes out visibly bolder after ANY content-filtering
+# operation -- for us, an Edit Text commit. Idempotent.
+# ---------------------------------------------------------------------------
+set(_opf "${MUPDF_DIR}/source/pdf/pdf-op-filter.c")
+if(EXISTS "${_opf}")
+	file(READ "${_opf}" _opf_text)
+	if(_opf_text MATCHES "if \\(sane_tr & 2\\)[ \t\r\n]+flush \\|= FLUSH_COLOR_S;")
+		string(REGEX REPLACE "(if \\(sane_tr & 2\\)[ \t\r\n]+flush \\|= FLUSH_COLOR_S)(;)"
+			"\\1 | FLUSH_STROKE_STATE\\2" _opf_text "${_opf_text}")
+		file(WRITE "${_opf}" "${_opf_text}")
+		message(STATUS "Patched MuPDF pdf-op-filter.c (stroked-text line width)")
+	endif()
+endif()
 include(${CMAKE_SOURCE_DIR}/cmake/MuPDFSourceList.cmake)
 
 mupdf_extract_src(FREETYPE_SRC FREETYPE_SOURCES)

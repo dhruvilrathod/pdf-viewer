@@ -122,7 +122,134 @@ std::wstring cleanFontFamily(const char* rawName, int& bold, int& italic)
 	return w;
 }
 
-fz_font* loadWindowsFont(fz_context* ctx, const char* name, int bold, int italic, int /*needs_exact_metrics*/)
+// ---------------------------------------------------------------------------
+// Giving system fonts glyph names.
+//
+// MuPDF looks glyphs up BY NAME when a PDF's font dictionary says /Type1 (even
+// for a non-embedded "Helvetica" that we substitute with the installed Arial,
+// a TrueType font): WinAnsi code 0x92 becomes "quoteright", and
+// ft_name_index() asks FreeType for that name. Windows' own fonts (Arial,
+// Times New Roman, Calibri...) ship a format-3 'post' table, i.e. NO glyph
+// names, so every non-ASCII Latin character (curly quotes, bullets, dashes,
+// accents) came out as .notdef -- a box. ft_name_index() also tries
+// "uniXXXX" for the name's Unicode value, so it is enough to name each glyph
+// that way, derived from the font's own cmap.
+// ---------------------------------------------------------------------------
+inline unsigned be16(const unsigned char* p) { return static_cast<unsigned>((p[0] << 8) | p[1]); }
+inline uint32_t be32(const unsigned char* p) { return (static_cast<uint32_t>(p[0]) << 24) | (static_cast<uint32_t>(p[1]) << 16) | (static_cast<uint32_t>(p[2]) << 8) | p[3]; }
+inline void put16(std::vector<unsigned char>& v, unsigned x) { v.push_back(static_cast<unsigned char>(x >> 8)); v.push_back(static_cast<unsigned char>(x)); }
+inline void put32(unsigned char* p, uint32_t x) { p[0] = static_cast<unsigned char>(x >> 24); p[1] = static_cast<unsigned char>(x >> 16); p[2] = static_cast<unsigned char>(x >> 8); p[3] = static_cast<unsigned char>(x); }
+
+// Rewrites `data` and returns true when it is a plain TrueType font whose
+// 'post' table has no names. Any irregularity leaves `data` untouched.
+bool addUnicodeGlyphNames(std::vector<unsigned char>& data)
+{
+	const size_t size = data.size();
+	if (size < 12) return false;
+	const uint32_t tag0 = be32(data.data());
+	if (tag0 != 0x00010000 && tag0 != 0x74727565 /* 'true' */) return false;
+	const unsigned numTables = be16(data.data() + 4);
+	if (12 + static_cast<size_t>(numTables) * 16 > size) return false;
+
+	size_t postRec = 0, cmapOff = 0, cmapLen = 0, maxpOff = 0;
+	for (unsigned i = 0; i < numTables; ++i) {
+		const unsigned char* r = data.data() + 12 + i * 16;
+		const uint32_t t = be32(r), off = be32(r + 8), len = be32(r + 12);
+		if (static_cast<size_t>(off) + len > size) continue;
+		if (t == 0x706f7374) postRec = 12 + i * 16;                  // 'post'
+		else if (t == 0x636d6170) { cmapOff = off; cmapLen = len; }  // 'cmap'
+		else if (t == 0x6d617870) maxpOff = off;                     // 'maxp'
+	}
+	if (!postRec || !cmapOff || !maxpOff || cmapLen < 4) return false;
+	const size_t postOff = be32(data.data() + postRec + 8), postLen = be32(data.data() + postRec + 12);
+	if (postLen < 32 || postOff + 32 > size) return false;
+	if (be32(data.data() + postOff) != 0x00030000) return false; // already has names (or an unknown format)
+	const unsigned numGlyphs = be16(data.data() + maxpOff + 4);
+	if (numGlyphs < 2) return false;
+
+	// Unicode cmap subtable: (3,10) format 12, else (3,1)/(0,*) format 4.
+	const unsigned char* cm = data.data() + cmapOff;
+	const unsigned nSub = be16(cm + 2);
+	size_t sub12 = 0, sub4 = 0;
+	for (unsigned i = 0; i < nSub && 4 + (i + 1) * 8 <= cmapLen; ++i) {
+		const unsigned plat = be16(cm + 4 + i * 8), enc = be16(cm + 6 + i * 8);
+		const size_t off = be32(cm + 8 + i * 8);
+		if (off + 4 > cmapLen) continue;
+		const unsigned fmt = be16(cm + off);
+		if (plat == 3 && enc == 10 && fmt == 12) sub12 = off;
+		else if (((plat == 3 && enc == 1) || plat == 0) && fmt == 4 && !sub4) sub4 = off;
+	}
+	if (!sub12 && !sub4) return false;
+
+	std::vector<uint32_t> uniOf(numGlyphs, 0); // lowest Unicode value mapped to each glyph
+	auto note = [&](uint32_t u, unsigned g) {
+		if (g == 0 || g >= numGlyphs || u == 0 || u > 0x10FFFF) return;
+		if (uniOf[g] == 0 || u < uniOf[g]) uniOf[g] = u;
+	};
+	if (sub12) {
+		const unsigned char* s = cm + sub12;
+		if (sub12 + 16 > cmapLen) return false;
+		const uint32_t n = be32(s + 12);
+		if (sub12 + 16 + static_cast<size_t>(n) * 12 > cmapLen) return false;
+		for (uint32_t i = 0; i < n; ++i) {
+			const unsigned char* g = s + 16 + i * 12;
+			const uint32_t a = be32(g), b = be32(g + 4), gid = be32(g + 8);
+			if (b < a || b - a > 0x10FFFF) continue;
+			for (uint32_t u = a; u <= b; ++u) note(u, gid + (u - a));
+		}
+	} else {
+		const unsigned char* s = cm + sub4;
+		if (sub4 + 14 > cmapLen) return false;
+		const unsigned segX2 = be16(s + 6), segs = segX2 / 2;
+		const size_t endP = 14, startP = 16 + segX2, deltaP = startP + segX2, rangeP = deltaP + segX2;
+		if (sub4 + rangeP + segX2 > cmapLen) return false;
+		for (unsigned i = 0; i < segs; ++i) {
+			const unsigned end = be16(s + endP + i * 2), start = be16(s + startP + i * 2);
+			const int delta = static_cast<int16_t>(be16(s + deltaP + i * 2));
+			const unsigned ro = be16(s + rangeP + i * 2);
+			for (unsigned u = start; u <= end && u != 0xFFFF; ++u) {
+				unsigned g;
+				if (ro == 0) g = static_cast<unsigned>(static_cast<int>(u) + delta) & 0xFFFF;
+				else {
+					const size_t at = rangeP + i * 2 + ro + static_cast<size_t>(u - start) * 2; // relative to subtable
+					if (sub4 + at + 2 > cmapLen) continue;
+					g = be16(s + at);
+					if (g) g = static_cast<unsigned>(static_cast<int>(g) + delta) & 0xFFFF;
+				}
+				note(u, g);
+			}
+		}
+	}
+
+	// New 'post' (format 2.0): same 32-byte header, one name per glyph.
+	std::vector<unsigned char> post(data.begin() + postOff, data.begin() + postOff + 32);
+	put32(post.data(), 0x00020000);
+	put16(post, numGlyphs);
+	std::vector<std::string> names; // custom string i is name number 258+i
+	names.push_back("_");           // shared by every glyph the cmap never reaches
+	std::vector<unsigned> nameIdx(numGlyphs, 258);
+	for (unsigned g = 1; g < numGlyphs; ++g) {
+		if (uniOf[g] == 0) continue;
+		char buf[16];
+		std::snprintf(buf, sizeof buf, uniOf[g] > 0xFFFF ? "u%05X" : "uni%04X", static_cast<unsigned>(uniOf[g]));
+		names.push_back(buf);
+		nameIdx[g] = static_cast<unsigned>(258 + names.size() - 1);
+	}
+	for (unsigned g = 0; g < numGlyphs; ++g) put16(post, g == 0 ? 0 : nameIdx[g]); // 0 = ".notdef"
+	for (const std::string& n : names) { post.push_back(static_cast<unsigned char>(n.size())); post.insert(post.end(), n.begin(), n.end()); }
+
+	// Append it to the file and repoint the directory entry.
+	while (data.size() % 4) data.push_back(0);
+	const size_t newOff = data.size();
+	data.insert(data.end(), post.begin(), post.end());
+	put32(data.data() + postRec + 8, static_cast<uint32_t>(newOff));
+	put32(data.data() + postRec + 12, static_cast<uint32_t>(post.size()));
+	return true;
+}
+
+// nameGlyphs: add "uniXXXX" glyph names (see above). True for MuPDF's
+// substitution hook; false when the raw font file is about to be embedded.
+fz_font* loadWindowsFontImpl(fz_context* ctx, const char* name, int bold, int italic, bool nameGlyphs)
 {
 	std::wstring family = cleanFontFamily(name, bold, italic);
 	if (family.empty()) return nullptr;
@@ -149,11 +276,12 @@ fz_font* loadWindowsFont(fz_context* ctx, const char* name, int bold, int italic
 		if (size != GDI_ERROR && size > 0) {
 			std::vector<unsigned char> data(size);
 			if (GetFontData(hdc, 0, 0, data.data(), size) == size) {
+				if (nameGlyphs) addUnicodeGlyphNames(data);
 				std::string fname = toUtf8(family.c_str());
 				fz_buffer* buf = nullptr;
 				fz_var(buf);
 				fz_try(ctx) {
-					buf = fz_new_buffer_from_copied_data(ctx, data.data(), size);
+					buf = fz_new_buffer_from_copied_data(ctx, data.data(), data.size());
 					font = fz_new_font_from_buffer(ctx, fname.c_str(), buf, 0, 0);
 				}
 				fz_always(ctx) {
@@ -170,6 +298,12 @@ fz_font* loadWindowsFont(fz_context* ctx, const char* name, int bold, int italic
 	DeleteObject(hf);
 	DeleteDC(hdc);
 	return font;
+}
+
+// The hook MuPDF calls for fonts a PDF doesn't embed.
+fz_font* loadWindowsFont(fz_context* ctx, const char* name, int bold, int italic, int /*needs_exact_metrics*/)
+{
+	return loadWindowsFontImpl(ctx, name, bold, italic, true);
 }
 
 // Install the Windows font hook on a context. Latin/named lookups go through
@@ -4101,12 +4235,12 @@ bool PdfDocument::replaceTextRun(int page, const TextRun& run, const std::wstrin
 			// Fall back to the installed Windows font of the same name.
 			int bold = run.bold, italic = run.italic;
 			std::string family = toUtf8(cleanFontFamily(run.fontName.c_str(), bold, italic).c_str());
-			sysFont = loadWindowsFont(ctx_, run.fontName.c_str(), bold, italic, 0);
+			sysFont = loadWindowsFontImpl(ctx_, run.fontName.c_str(), bold, italic, false);
 			if (sysFont) {
 				note = "Some typed characters aren't in this PDF's copy of the font, so the installed \"" +
 					family + "\" was used.";
 			} else {
-				sysFont = loadWindowsFont(ctx_, "Arial", bold, italic, 0);
+				sysFont = loadWindowsFontImpl(ctx_, "Arial", bold, italic, false);
 				if (!sysFont) fz_throw(ctx_, FZ_ERROR_GENERIC, "no usable font installed");
 				family = "Arial";
 				note = "The font \"" + run.fontName + "\" isn't installed on this PC, so Arial was used.";

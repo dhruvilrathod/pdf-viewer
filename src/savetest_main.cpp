@@ -998,6 +998,48 @@ int wmain(int argc, wchar_t** argv)
 		return 0;
 	}
 
+	// --renderpng mode: renders page argv[4] (default 0) at 2x to <output>.
+	if (argc > 3 && wcscmp(argv[3], L"--renderpng") == 0) {
+		Gdiplus::GdiplusStartupInput gdipIn;
+		ULONG_PTR gdipToken = 0;
+		if (Gdiplus::GdiplusStartup(&gdipToken, &gdipIn, nullptr) != Gdiplus::Ok) return 1;
+		PdfDocument doc; std::string e; bool npw = false;
+		if (!doc.open(input, e, npw)) { std::printf("open FAILED: %s\n", e.c_str()); return 2; }
+		PageBitmap pb = doc.renderPage((argc > 4) ? _wtoi(argv[4]) : 0, 2.0f);
+		Gdiplus::Bitmap bmp(pb.hbmp, nullptr);
+		CLSID pngClsid = { 0x557cf406, 0x1a04, 0x11d3, { 0x9a, 0x73, 0x00, 0x00, 0xf8, 0x1e, 0xf3, 0x2e } };
+		bmp.Save(output, &pngClsid, nullptr);
+		std::printf("wrote render\n");
+		return 0;
+	}
+
+	// --dumpfonts mode: prints the font dictionaries of a page's /Resources
+	// (argv[4] = page, default 0), one level deep plus descriptors.
+	if (argc > 3 && wcscmp(argv[3], L"--dumpfonts") == 0) {
+		fz_context* ctx = fz_new_context(nullptr, nullptr, FZ_STORE_DEFAULT);
+		fz_register_document_handlers(ctx);
+		std::string up = ToUtf8(input);
+		fz_try(ctx) {
+			pdf_document* pdf = pdf_open_document(ctx, up.c_str());
+			int pageNo = (argc > 4) ? _wtoi(argv[4]) : 0;
+			pdf_obj* page = pdf_lookup_page_obj(ctx, pdf, pageNo);
+			pdf_obj* res = pdf_dict_get_inheritable(ctx, page, PDF_NAME(Resources));
+			pdf_obj* fonts = pdf_dict_get(ctx, res, PDF_NAME(Font));
+			for (int i = 0; i < pdf_dict_len(ctx, fonts); ++i) {
+				pdf_obj* f = pdf_resolve_indirect(ctx, pdf_dict_get_val(ctx, fonts, i));
+				std::printf("=== /%s (obj %d)\n", pdf_to_name(ctx, pdf_dict_get_key(ctx, fonts, i)), pdf_to_num(ctx, f));
+				pdf_print_obj(ctx, fz_stdout(ctx), f, 0, 0);
+				std::printf("\n");
+				pdf_obj* d = pdf_resolve_indirect(ctx, pdf_dict_get(ctx, f, PDF_NAME(FontDescriptor)));
+				if (d) { pdf_print_obj(ctx, fz_stdout(ctx), d, 0, 0); std::printf("\n"); }
+			}
+			pdf_drop_document(ctx, pdf);
+		}
+		fz_catch(ctx) { std::printf("FAILED: %s\n", fz_caught_message(ctx)); }
+		fz_drop_context(ctx);
+		return 0;
+	}
+
 	// --dumpruns mode: prints every text run on page 0 whose text contains
 	// argv[4] (or all of them if it is "*"), glyph by glyph, to show how a line
 	// is actually stored (positions, advances, inferred spaces).
@@ -1030,6 +1072,14 @@ int wmain(int argc, wchar_t** argv)
 		struct GdipShutdown { ULONG_PTR t; ~GdipShutdown() { Gdiplus::GdiplusShutdown(t); } } gdipGuard{ gdipToken };
 		PdfDocument doc; std::string e; bool npw = false;
 		if (!doc.open(input, e, npw)) { std::printf("open FAILED: %s\n", e.c_str()); return 2; }
+		// EDITTEXT_INK=<page>: draw a red ink stroke first, as the app session does.
+		if (const wchar_t* inkPage = _wgetenv(L"EDITTEXT_INK")) {
+			std::vector<std::vector<PagePointF>> strokes(1);
+			for (int i = 0; i < 20; ++i) strokes[0].push_back({ 40.0f + i * 5.0f, 60.0f + (i % 3) * 3.0f });
+			std::string ie;
+			bool iok = doc.addInk(_wtoi(inkPage), strokes, 0x0000FF, 1.5f, ie);
+			std::printf("ink annotation: %s %s\n", iok ? "added" : "FAILED", ie.c_str());
+		}
 		auto savePng = [&](PdfDocument& d, int page, const wchar_t* suffix) {
 			PageBitmap pb = d.renderPage(page, 1.5f);
 			Gdiplus::Bitmap bmp(pb.hbmp, nullptr);
@@ -1042,6 +1092,31 @@ int wmain(int argc, wchar_t** argv)
 		std::vector<std::string> editedKeys;
 		std::map<std::string, std::pair<size_t, TextGlyph>> expStyle; // run key -> (first changed index, style to match)
 		std::vector<TextRun> before;
+		// Total "darkness" inside each run's box at 2x: used to prove that runs we
+		// did NOT edit still render exactly as before (a content filter that drops
+		// the line width of fill+stroke text makes every such heading bolder).
+		auto inkSums = [](PdfDocument& d, int pg, const std::vector<TextRun>& runs) {
+			std::map<std::string, long long> m;
+			const float sc = 2.0f;
+			PageBitmap pb = d.renderPage(pg, sc);
+			HDC hdc = CreateCompatibleDC(nullptr);
+			HGDIOBJ old = SelectObject(hdc, pb.hbmp);
+			for (const TextRun& r : runs) {
+				if (r.glyphs.empty()) continue;
+				long long sum = 0;
+				for (int y = (std::max)(0, static_cast<int>(r.bbox.y0 * sc)); y < static_cast<int>(r.bbox.y1 * sc) + 1 && y < pb.height; ++y)
+					for (int x = (std::max)(0, static_cast<int>(r.bbox.x0 * sc)); x < static_cast<int>(r.bbox.x1 * sc) + 1 && x < pb.width; ++x) {
+						COLORREF c = GetPixel(hdc, x, y);
+						sum += 765 - (GetRValue(c) + GetGValue(c) + GetBValue(c));
+					}
+				m[std::to_string(static_cast<int>(r.glyphs[0].x)) + "," + std::to_string(static_cast<int>(r.glyphs[0].y))] = sum;
+			}
+			SelectObject(hdc, old);
+			DeleteDC(hdc);
+			return m;
+		};
+		std::map<std::string, long long> baseInk;
+		std::vector<TextRun> editedRuns;
 		for (int a = 4; a + 1 < argc; a += 2) {
 			std::wstring find = argv[a], repl = argv[a + 1];
 			if (repl == L"<del>") repl.clear(); // shells drop empty arguments
@@ -1051,7 +1126,7 @@ int wmain(int argc, wchar_t** argv)
 				for (const TextRun& r : runs) {
 					size_t at = r.text.find(find);
 					if (at == std::wstring::npos) continue;
-					if (page < 0) { page = p; before = runs; savePng(doc, p, L".before.png"); }
+					if (page < 0) { page = p; before = runs; savePng(doc, p, L".before.png"); baseInk = inkSums(doc, p, before); }
 					std::wstring nt = r.text.substr(0, at) + repl + r.text.substr(at + find.size());
 					std::string note;
 					bool ok = doc.replaceTextRun(p, r, nt, e, note);
@@ -1065,7 +1140,7 @@ int wmain(int argc, wchar_t** argv)
 					// Re-editing a line supersedes what an earlier edit expected of it.
 					expected.erase(std::remove(expected.begin(), expected.end(), old), expected.end());
 					expected.push_back(trimmed);
-					editedKeys.push_back(runKey(r));
+					editedKeys.push_back(runKey(r)); editedRuns.push_back(r);
 					// The style replacement text must take: that of the character
 					// before the first change (the engine's own rule).
 					size_t kk = 0;
@@ -1162,6 +1237,29 @@ int wmain(int argc, wchar_t** argv)
 				}
 				SelectObject(hdc, old);
 				DeleteDC(hdc);
+			}
+			// Runs away from the edit must also LOOK the same: same ink (allowing
+			// 0.5% for anti-aliasing noise).
+			{
+				auto now = inkSums(d, page, after);
+				int checked = 0; std::wstring heavier;
+				for (const TextRun& b : before) {
+					if (b.glyphs.empty()) continue;
+					bool nearEdit = false;
+					for (const TextRun& e2 : editedRuns)
+						if (std::fabs(((b.bbox.y0 + b.bbox.y1) - (e2.bbox.y0 + e2.bbox.y1)) / 2) < 1.5f * (std::max)(b.size, e2.size) &&
+							b.bbox.x0 < e2.bbox.x1 + 20 && b.bbox.x1 > e2.bbox.x0 - 20) nearEdit = true;
+					if (nearEdit) continue;
+					std::string k = runKey(b);
+					auto bi = baseInk.find(k), ni = now.find(k);
+					if (bi == baseInk.end() || ni == now.end() || bi->second < 2000) continue;
+					++checked;
+					double ratio = static_cast<double>(ni->second) / static_cast<double>(bi->second);
+					if (ratio > 1.005 || ratio < 0.995) heavier += L"[" + b.text.substr(0, 24) + L"] ";
+				}
+				std::wprintf(L"  [%hs] render check: %d untouched runs %ls%ls\n", stage, checked,
+					heavier.empty() ? L"render identically" : L"RENDER DIFFERENTLY: ", heavier.c_str());
+				if (!heavier.empty()) ++failures;
 			}
 			// Every run we didn't edit must still be there, same text, same place.
 			int untouched = 0, lost = 0;
