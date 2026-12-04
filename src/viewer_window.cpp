@@ -913,6 +913,10 @@ public:
 	void printPreviewGoTo(int index);
 	void endPrintPreview();
 	bool printPreviewActive() const { return printPreviewActive_; }
+	// The document page the preview is showing right now, or -1.
+	int printPreviewDocPage() const {
+		return (printPreviewActive_ && !printPreviewPages_.empty()) ? printPreviewPages_[static_cast<size_t>(printPreviewCursor_)] : -1;
+	}
 	int printPreviewPageCount() const { return static_cast<int>(printPreviewPages_.size()); }
 	int printPreviewCursor() const { return printPreviewCursor_; }
 
@@ -1998,6 +2002,16 @@ private:
 	bool printSaveAsPdfSelected() const;
 	void doSaveRangeAsPdf();
 	PrintSettings readPrintSettingsFromPanel() const;
+	// The page being viewed when the print panel opened: "Current page" means
+	// that one. The canvas's own current page can't be trusted while the
+	// preview replaces the document view (it fell back to page 1).
+	int printOriginPage_ = 0;
+	// "Current page" = the page the PREVIEW is showing (scrolled to in the
+	// panel), falling back to the page viewed when the panel opened.
+	int printCurrentPage() const {
+		int p = canvas_ ? canvas_->printPreviewDocPage() : -1;
+		return p >= 0 ? p : printOriginPage_;
+	}
 
 	// Rich-text-editor side panel -- right-docked like the print panel (and
 	// mutually exclusive with it: opening either closes the other, since
@@ -5111,8 +5125,15 @@ void CanvasView::beginPrintPreview(std::vector<int> pages, bool grayscale, bool 
 void CanvasView::setPrintPreviewOptions(std::vector<int> pages, bool grayscale, bool landscape)
 {
 	if (!printPreviewActive_) return;
+	// Stay on the document page being looked at if it's still in the range
+	// (e.g. Current page -> All pages, or toggling colour), else clamp.
+	const int shown = printPreviewDocPage();
 	printPreviewPages_ = std::move(pages);
-	printPreviewCursor_ = std::clamp(printPreviewCursor_, 0, std::max(0, static_cast<int>(printPreviewPages_.size()) - 1));
+	auto it = std::find(printPreviewPages_.begin(), printPreviewPages_.end(), shown);
+	if (shown >= 0 && it != printPreviewPages_.end())
+		printPreviewCursor_ = static_cast<int>(it - printPreviewPages_.begin());
+	else
+		printPreviewCursor_ = std::clamp(printPreviewCursor_, 0, std::max(0, static_cast<int>(printPreviewPages_.size()) - 1));
 	printPreviewGrayscale_ = grayscale;
 	printPreviewLandscape_ = landscape;
 	invalidate();
@@ -8204,6 +8225,7 @@ void FrameWindow::showPrintPanel(bool show)
 	if (show == printPanelVisible_) return;
 	if (show) {
 		if (!doc_ || !doc_->isOpen() || !canvas_) return;
+		printOriginPage_ = canvas_->currentPage(); // before the preview takes over the view
 		if (textPanelVisible_) showTextEditorPanel(false); // one right-hand panel at a time
 		// Signing is a tool, not just a panel, so back out of the tool too --
 		// otherwise the canvas would still be stamping signatures on click
@@ -8306,7 +8328,7 @@ void FrameWindow::updatePrintPreviewFromPanel()
 	SetWindowTextW(printGo_, toPdf ? L"Save as PDF..." : L"Print");
 	if (toPdf) { s.grayscale = false; s.landscape = false; } // preview what will actually be written
 
-	int curPage = canvas_->currentPage();
+	int curPage = printCurrentPage();
 	std::vector<int> pages = ResolvePrintPages(s, doc_->pageCount(), curPage);
 	if (!canvas_->printPreviewActive())
 		canvas_->beginPrintPreview(pages, s.grayscale, s.landscape);
@@ -8337,7 +8359,7 @@ void FrameWindow::doSaveRangeAsPdf()
 	canvas_->flushPendingEdit(); // in-progress typing belongs in the exported pages
 
 	PrintSettings s = readPrintSettingsFromPanel();
-	std::vector<int> pages = ResolvePrintPages(s, doc_->pageCount(), canvas_->currentPage());
+	std::vector<int> pages = ResolvePrintPages(s, doc_->pageCount(), printCurrentPage());
 	if (pages.empty()) {
 		MessageBoxW(hwnd_, L"No pages selected -- check the page range.", L"Save as PDF", MB_OK | MB_ICONWARNING);
 		return;
@@ -8382,7 +8404,7 @@ void FrameWindow::doExecutePrint()
 	if (!doc_ || !doc_->isOpen() || !canvas_) return;
 	if (printSaveAsPdfSelected()) { doSaveRangeAsPdf(); return; }
 	PrintSettings s = readPrintSettingsFromPanel();
-	std::vector<int> pages = ResolvePrintPages(s, doc_->pageCount(), canvas_->currentPage());
+	std::vector<int> pages = ResolvePrintPages(s, doc_->pageCount(), printCurrentPage());
 	if (pages.empty()) {
 		MessageBoxW(hwnd_, L"No pages to print -- check the page range.", L"Print", MB_OK | MB_ICONWARNING);
 		return;

@@ -272,10 +272,10 @@ bool ExecutePrintJob(HWND owner, PdfDocument& doc, const PrintSettings& settings
 	std::wstring printer = settings.printerName.empty() ? DefaultPrinterName() : settings.printerName;
 	if (printer.empty()) { err = "no printer available"; return false; }
 
-	// DEVMODE drives paper orientation (and is where a driver that DOES honor
-	// dmColor could pick up grayscale -- but printOnePage's own desaturation
-	// is what actually guarantees it, since not all drivers honor dmColor for
-	// a StretchBlt'd bitmap).
+	// DEVMODE drives paper orientation and colour mode. For grayscale,
+	// printOnePage's own desaturation is what guarantees it (not all drivers
+	// honour dmColor); for colour, dmColor is REQUIRED -- a driver defaulting
+	// to mono prints any bitmap black and white.
 	HANDLE hPrinter = nullptr;
 	if (!OpenPrinterW(const_cast<LPWSTR>(printer.c_str()), &hPrinter, nullptr)) {
 		err = "could not open printer";
@@ -293,6 +293,13 @@ bool ExecutePrintJob(HWND owner, PdfDocument& doc, const PrintSettings& settings
 	if (dm) {
 		dm->dmFields |= DM_ORIENTATION;
 		dm->dmOrientation = settings.landscape ? DMORIENT_LANDSCAPE : DMORIENT_PORTRAIT;
+		// Colour must be asked for explicitly. The DEVMODE above is the
+		// printer's DEFAULT one, and many office printers (and admins) default
+		// to grayscale/mono to save toner -- so without this a "Color" print
+		// still came out black and white. Grayscale is requested too, so a
+		// driver that honours it saves colour toner.
+		dm->dmFields |= DM_COLOR;
+		dm->dmColor = settings.grayscale ? DMCOLOR_MONOCHROME : DMCOLOR_COLOR;
 		DocumentPropertiesW(owner, hPrinter, const_cast<LPWSTR>(printer.c_str()), dm, dm, DM_IN_BUFFER | DM_OUT_BUFFER);
 	}
 	ClosePrinter(hPrinter);

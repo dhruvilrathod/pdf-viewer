@@ -26,17 +26,17 @@ struct PrintSettings {
 	// printer's own resolution -- past that there is nothing left to gain --
 	// and printOnePage() steps down if the allocation fails rather than
 	// dropping the page. See kPrintDpiChoices for the values the panel offers.
-	int renderDpi = 600;
+	int renderDpi = 1200;
 };
 
 // The DPI values the print panel's Quality combo offers, and the default one
-// (index into this list). 600 is the default: it's the native resolution of
-// most office lasers, so nothing gets scaled for them -- the old fixed 200 DPI
-// cap is what visibly softened printed text. 1200 is there for commercial
-// printers that really do mark at that resolution.
+// (index into this list). The highest is the default (user preference): since
+// printOnePage never renders above the printer's own resolution, a 600 DPI laser
+// still gets exactly 600 -- the old fixed 200 DPI cap is what softened text.
+// 1200 only costs time/memory on printers that really mark at 1200.
 constexpr int kPrintDpiChoiceCount = 5;
 extern const int kPrintDpiChoices[kPrintDpiChoiceCount];
-constexpr int kPrintDpiDefaultIndex = 3;
+constexpr int kPrintDpiDefaultIndex = kPrintDpiChoiceCount - 1; // highest (1200); rendering is still capped at the printer's own DPI
 
 // Installed printer names (EnumPrintersW), for the panel's printer combo box.
 std::vector<std::wstring> ListPrinterNames();
