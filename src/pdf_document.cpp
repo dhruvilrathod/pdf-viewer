@@ -5,6 +5,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <cwctype>
@@ -1102,6 +1103,149 @@ std::string normalizeNewlines(const std::string& s)
 
 } // namespace
 
+// ---------------------------------------------------------------------------
+// Strike-out lines: the marks clerks draw over a section that doesn't apply
+// (a Z or inverted Z, a single line, or rows/columns of lines). Stored as a
+// Stamp annotation whose appearance is the vector lines, marked with custom
+// /PDFastStrike (line width) and /PDFastStrikeShape keys. Resizing
+// REGENERATES the appearance at the new size rather than letting a viewer
+// stretch it, so the line thickness stays what was chosen however wide or
+// tall the box gets, and row/column counts follow the box.
+// ---------------------------------------------------------------------------
+std::vector<StrikeSeg> StrikeSegments(int shape, float w, float h, float lw)
+{
+	std::vector<StrikeSeg> s;
+	// Inset by half the width so round caps stay inside the box.
+	const float m = std::min(lw * 0.5f, std::min(w, h) * 0.5f);
+	const float xl = m, xr = w - m, yt = m, yb = h - m; // y-down, top edge is yt
+	switch (shape) {
+	case kStrikeZ:
+		s = { { xl, yt, xr, yt }, { xr, yt, xl, yb }, { xl, yb, xr, yb } };
+		break;
+	case kStrikeStraight: s = { { xl, (yt + yb) * 0.5f, xr, (yt + yb) * 0.5f } }; break;
+	case kStrikeLine:   s = { { xl, yt, xr, yb } }; break;
+	case kStrikeLineUp: s = { { xl, yb, xr, yt } }; break;
+	case kStrikeHorizontal: {
+		// Evenly spaced from the top edge to the bottom edge, about one every
+		// kStrikeGapPt; a box too thin for two gets a single mid-height line.
+		const float inner = yb - yt;
+		const int n = std::clamp(static_cast<int>(std::lround(inner / kStrikeGapPt)) + 1, 1, 200);
+		for (int i = 0; i < n; ++i) {
+			float y = n == 1 ? (yt + yb) * 0.5f : yt + inner * i / (n - 1);
+			s.push_back({ xl, y, xr, y });
+		}
+		break;
+	}
+	case kStrikeVertical: {
+		const float inner = xr - xl;
+		const int n = std::clamp(static_cast<int>(std::lround(inner / kStrikeGapPt)) + 1, 1, 200);
+		for (int i = 0; i < n; ++i) {
+			float x = n == 1 ? (xl + xr) * 0.5f : xl + inner * i / (n - 1);
+			s.push_back({ x, yt, x, yb });
+		}
+		break;
+	}
+	default: // kStrikeInvertedZ: top, diagonal top-left to bottom-right, bottom
+		s = { { xl, yt, xr, yt }, { xl, yt, xr, yb }, { xl, yb, xr, yb } };
+		break;
+	}
+	return s;
+}
+
+namespace {
+
+constexpr const char* kStrikeKey = "PDFastStrike";            // real: line width (pt); marks a strike-out
+constexpr const char* kStrikeShapeKey = "PDFastStrikeShape";   // int: StrikeShape (absent = inverted Z)
+
+void writeStrikeAppearance(fz_context* ctx, pdf_document* pdf, pdf_annot* annot,
+	float w, float h, float lw, int shape, const float rgb[3])
+{
+	fz_buffer* contents = nullptr;
+	pdf_obj* res = nullptr;
+	fz_var(contents);
+	fz_var(res);
+	fz_try(ctx) {
+		contents = fz_new_buffer(ctx, 512);
+		fz_append_printf(ctx, contents, "q %g %g %g RG %g w 1 J 1 j ", rgb[0], rgb[1], rgb[2], lw);
+		for (const StrikeSeg& s : StrikeSegments(shape, w, h, lw)) // y-down -> PDF y-up
+			fz_append_printf(ctx, contents, "%g %g m %g %g l S ", s.x0, h - s.y0, s.x1, h - s.y1);
+		fz_append_string(ctx, contents, "Q");
+		res = pdf_new_dict(ctx, pdf, 1);
+		// Sets /AP /N directly (see createImageStampAnnot): do NOT follow with
+		// pdf_update_annot, which would regenerate a generic rubber stamp.
+		pdf_set_annot_appearance(ctx, annot, "N", nullptr, fz_identity, fz_make_rect(0, 0, w, h), res, contents);
+	}
+	fz_always(ctx) {
+		if (contents) fz_drop_buffer(ctx, contents);
+		if (res) pdf_drop_obj(ctx, res);
+	}
+	fz_catch(ctx) { fz_rethrow(ctx); }
+}
+
+int strikeShapeOf(fz_context* ctx, pdf_annot* a)
+{
+	pdf_obj* o = pdf_dict_gets(ctx, pdf_annot_obj(ctx, a), kStrikeShapeKey);
+	return o ? pdf_to_int(ctx, o) : kStrikeInvertedZ;
+}
+
+// Distance from p to the segment a-b.
+float distToSegment(float px, float py, float ax, float ay, float bx, float by)
+{
+	float dx = bx - ax, dy = by - ay;
+	float len2 = dx * dx + dy * dy;
+	float t = len2 > 0 ? ((px - ax) * dx + (py - ay) * dy) / len2 : 0.0f;
+	t = std::clamp(t, 0.0f, 1.0f);
+	float cx = ax + t * dx - px, cy = ay + t * dy - py;
+	return std::sqrt(cx * cx + cy * cy);
+}
+
+// A strike-out only "is there" where its lines are, not across the whole box:
+// the box usually sits over form fields and text that must stay clickable.
+bool strikeLineHit(const AnnotInfo& a, float px, float py)
+{
+	float tol = std::max(4.0f, a.strikeWidth * 0.5f + 3.0f);
+	const PageRectPt& r = a.rect;
+	for (const StrikeSeg& s : StrikeSegments(a.strikeShape, r.x1 - r.x0, r.y1 - r.y0, a.strikeWidth))
+		if (distToSegment(px, py, r.x0 + s.x0, r.y0 + s.y0, r.x0 + s.x1, r.y0 + s.y1) <= tol) return true;
+	return false;
+}
+
+} // namespace
+
+bool PdfDocument::addStrikeLines(int page, PageRectPt rect, unsigned long color, float widthPt, int shape, std::string& err)
+{
+	pdf_document* pdf = ctx_ && doc_ ? pdf_document_from_fz_document(ctx_, doc_) : nullptr;
+	if (!pdf) { err = "not a PDF"; return false; }
+	fz_rect r = normRect(rect);
+	if (r.x1 - r.x0 < 2.0f || r.y1 - r.y0 < 2.0f) { err = "area too small"; return false; }
+	if (shape < 0 || shape >= kStrikeShapeCount) shape = kStrikeInvertedZ;
+
+	std::lock_guard<std::recursive_mutex> lock(mutex_);
+	pdf_page* pg = nullptr;
+	pdf_annot* annot = nullptr;
+	bool ok = false;
+	fz_try(ctx_) {
+		pg = pdf_load_page(ctx_, pdf, page);
+		annot = pdf_create_annot(ctx_, pg, PDF_ANNOT_STAMP);
+		pdf_set_annot_rect(ctx_, annot, r);
+		pdf_set_annot_flags(ctx_, annot, PDF_ANNOT_IS_PRINT); // must show on paper too
+		float col[3]; colorToFloat(color, col);
+		pdf_set_annot_color(ctx_, annot, 3, col);
+		float lw = std::clamp(widthPt, 0.25f, 24.0f);
+		pdf_dict_puts_drop(ctx_, pdf_annot_obj(ctx_, annot), kStrikeKey, pdf_new_real(ctx_, lw));
+		pdf_dict_puts_drop(ctx_, pdf_annot_obj(ctx_, annot), kStrikeShapeKey, pdf_new_int(ctx_, shape));
+		writeStrikeAppearance(ctx_, pdf, annot, r.x1 - r.x0, r.y1 - r.y0, lw, shape, col);
+		ok = true;
+	}
+	fz_always(ctx_) {
+		if (annot) pdf_drop_annot(ctx_, annot);
+		if (pg) fz_drop_page(ctx_, reinterpret_cast<fz_page*>(pg));
+	}
+	fz_catch(ctx_) { err = fz_caught_message(ctx_); ok = false; }
+	if (ok) dirty_ = true;
+	return ok;
+}
+
 bool PdfDocument::addTextBox(int page, PageRectPt rect, const std::string& utf8,
 	const std::string& font, float sizePt, unsigned long color, std::string& err)
 {
@@ -1618,7 +1762,12 @@ AnnotInfo describeAnnot(fz_context* ctx, pdf_annot* a, int idx)
 	}
 	case PDF_ANNOT_HIGHLIGHT: info.kind = AnnotKind::Highlight; break;
 	case PDF_ANNOT_INK: info.kind = AnnotKind::Ink; break;
-	case PDF_ANNOT_STAMP: info.kind = AnnotKind::Stamp; break;
+	case PDF_ANNOT_STAMP: {
+		info.kind = AnnotKind::Stamp;
+		pdf_obj* sk = pdf_dict_gets(ctx, pdf_annot_obj(ctx, a), kStrikeKey);
+		if (sk) { info.strike = true; info.strikeWidth = pdf_to_real(ctx, sk); info.strikeShape = strikeShapeOf(ctx, a); }
+		break;
+	}
 	default: info.kind = AnnotKind::Other; break;
 	}
 	return info;
@@ -1635,6 +1784,40 @@ pdf_annot* annotByIndex(fz_context* ctx, pdf_page* pg, int index)
 }
 
 } // namespace
+
+bool PdfDocument::restyleStrike(int page, int annotIndex, int shape, unsigned long color, float widthPt, std::string& err)
+{
+	pdf_document* pdf = ctx_ && doc_ ? pdf_document_from_fz_document(ctx_, doc_) : nullptr;
+	if (!pdf) { err = "not a PDF"; return false; }
+	std::lock_guard<std::recursive_mutex> lock(mutex_);
+	pdf_page* pg = nullptr;
+	bool ok = false;
+	fz_try(ctx_) {
+		pg = pdf_load_page(ctx_, pdf, page);
+		pdf_annot* a = annotByIndex(ctx_, pg, annotIndex);
+		pdf_obj* sk = a ? pdf_dict_gets(ctx_, pdf_annot_obj(ctx_, a), kStrikeKey) : nullptr;
+		if (!sk) { err = "not a strike-out"; }
+		else {
+			int curShape = strikeShapeOf(ctx_, a);
+			if (shape >= 0 && shape < kStrikeShapeCount) curShape = shape;
+			float lw = widthPt > 0 ? std::clamp(widthPt, 0.25f, 24.0f) : pdf_to_real(ctx_, sk);
+			float col[4] = { 0, 0, 0, 0 }; int n = 0;
+			pdf_annot_color(ctx_, a, &n, col);
+			if (n != 3) col[0] = col[1] = col[2] = 0;
+			if (color != kStrikeKeepColor) { colorToFloat(color, col); pdf_set_annot_color(ctx_, a, 3, col); }
+			pdf_dict_puts_drop(ctx_, pdf_annot_obj(ctx_, a), kStrikeKey, pdf_new_real(ctx_, lw));
+			pdf_dict_puts_drop(ctx_, pdf_annot_obj(ctx_, a), kStrikeShapeKey, pdf_new_int(ctx_, curShape));
+			fz_rect r = pdf_bound_annot(ctx_, a);
+			writeStrikeAppearance(ctx_, pdf, a, r.x1 - r.x0, r.y1 - r.y0, lw, curShape, col);
+			pdf_set_annot_resynthesised(ctx_, a);
+			ok = true;
+		}
+	}
+	fz_always(ctx_) { if (pg) fz_drop_page(ctx_, reinterpret_cast<fz_page*>(pg)); }
+	fz_catch(ctx_) { err = fz_caught_message(ctx_); ok = false; }
+	if (ok) dirty_ = true;
+	return ok;
+}
 
 std::vector<AnnotInfo> PdfDocument::pageAnnots(int page)
 {
@@ -1672,6 +1855,7 @@ AnnotInfo PdfDocument::annotAt(int page, PagePointF pt)
 			fz_rect r = pdf_bound_annot(ctx_, a);
 			if (pt.x < r.x0 || pt.x > r.x1 || pt.y < r.y0 || pt.y > r.y1) continue;
 			AnnotInfo cand = describeAnnot(ctx_, a, idx);
+			if (cand.strike && !strikeLineHit(cand, pt.x, pt.y)) continue; // in the box, but not on a line
 			if (cand.kind != AnnotKind::Other) info = cand;
 		}
 	}
@@ -1748,6 +1932,14 @@ bool PdfDocument::setAnnotRect(int page, int annotIndex, PageRectPt rect, std::s
 		pdf_annot* a = annotByIndex(ctx_, pg, annotIndex);
 		if (a) {
 			pdf_set_annot_rect(ctx_, a, r);
+			// Strike-out lines: redraw at the new size so the line width
+			// doesn't stretch with the box (see writeStrikeAppearance).
+			if (pdf_obj* sk = pdf_dict_gets(ctx_, pdf_annot_obj(ctx_, a), kStrikeKey)) {
+				float col[4] = { 0, 0, 0, 0 }; int n = 0;
+				pdf_annot_color(ctx_, a, &n, col);
+				if (n != 3) col[0] = col[1] = col[2] = 0;
+				writeStrikeAppearance(ctx_, pdf, a, r.x1 - r.x0, r.y1 - r.y0, pdf_to_real(ctx_, sk), strikeShapeOf(ctx_, a), col);
+			}
 			// The annotation's /AP /N form stretches its own /BBox onto /Rect,
 			// so moving/resizing the rect rescales the existing appearance for
 			// free -- no need to regenerate anything. But pdf_set_annot_rect
@@ -1805,6 +1997,15 @@ bool PdfDocument::duplicateAnnot(int srcPage, int srcAnnotIndex, int dstPage,
 				// Ours now, so MuPDF must not regenerate it (it has its own
 				// Stamp appearance generator -- see setAnnotRect).
 				pdf_set_annot_resynthesised(ctx_, copy);
+				// A copy of strike-out lines stays one: it must keep its
+				// width/colour so a later resize can redraw it.
+				if (pdf_obj* sk = pdf_dict_gets(ctx_, pdf_annot_obj(ctx_, src), kStrikeKey)) {
+					pdf_dict_puts(ctx_, pdf_annot_obj(ctx_, copy), kStrikeKey, sk);
+					pdf_dict_puts_drop(ctx_, pdf_annot_obj(ctx_, copy), kStrikeShapeKey, pdf_new_int(ctx_, strikeShapeOf(ctx_, src)));
+					float col[4] = { 0, 0, 0, 0 }; int n = 0;
+					pdf_annot_color(ctx_, src, &n, col);
+					if (n == 3) pdf_set_annot_color(ctx_, copy, 3, col);
+				}
 				ok = true;
 			}
 		}

@@ -100,7 +100,11 @@
 #define IDC_REDACT_COLOR   1234  // toggles the box color used at Apply time between black/white
 #define IDM_TOOLS_INSERT_IMAGE 1235  // Tools menu: place an image file on the page as a movable stamp
 #define IDM_TOOL_EDITTEXT      1236  // toolbar radio tool: edit the PDF's own (content-stream) text in place
+#define IDM_TOOL_STRIKE        1238  // toolbar radio tool: drag a box to draw strike-out lines (top, diagonal, bottom) across an unused form section
 #define IDM_TOOL_OCR           1237  // toolbar toggle: OCR scanned pages so their text can be selected/searched/saved
+#define IDC_STRIKE_LABEL       1239  // strike-out options bar (visible while the Strike tool is active)
+#define IDC_STRIKE_SHAPE       1240  // design dropdown
+#define IDC_STRIKE_DONE        1241
 
 // Organize side-panel action strip (bottom of the thumbnail column)
 #define IDC_ORGANIZE_INSERT  1127

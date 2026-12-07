@@ -998,6 +998,129 @@ int wmain(int argc, wchar_t** argv)
 		return 0;
 	}
 
+	// --striketest mode: strike-out lines (top, diagonal, bottom) as a movable,
+	// resizable stamp: drawn, hit-tested on the lines only, resized with the
+	// line width preserved, and surviving save + reopen.
+	if (argc > 3 && wcscmp(argv[3], L"--striketest") == 0) {
+		PdfDocument doc; std::string e; bool npw = false;
+		if (!doc.open(input, e, npw)) { std::printf("open FAILED: %s\n", e.c_str()); return 2; }
+		int failures = 0;
+		auto check = [&](bool ok, const char* what) { std::printf("  [%s] %s\n", ok ? "ok" : "FAIL", what); if (!ok) ++failures; };
+		// Darkness of the 2x render at a page point (3x3 average, 0 = white).
+		auto dark = [](PdfDocument& d, float px, float py) {
+			PageBitmap pb = d.renderPage(0, 2.0f);
+			HDC hdc = CreateCompatibleDC(nullptr);
+			HGDIOBJ old = SelectObject(hdc, pb.hbmp);
+			int s = 0;
+			for (int dy = -1; dy <= 1; ++dy) for (int dx = -1; dx <= 1; ++dx) {
+				COLORREF c = GetPixel(hdc, static_cast<int>(px * 2) + dx, static_cast<int>(py * 2) + dy);
+				s += 255 - (GetRValue(c) + GetGValue(c) + GetBValue(c)) / 3;
+			}
+			SelectObject(hdc, old); DeleteDC(hdc);
+			return s / 9;
+		};
+		// Total ink inside a page rect, to compare line weight before/after.
+		auto inkIn = [](PdfDocument& d, PageRectPt r) {
+			PageBitmap pb = d.renderPage(0, 2.0f);
+			HDC hdc = CreateCompatibleDC(nullptr);
+			HGDIOBJ old = SelectObject(hdc, pb.hbmp);
+			long long s = 0;
+			for (int y = static_cast<int>(r.y0 * 2); y < static_cast<int>(r.y1 * 2); ++y)
+				for (int x = static_cast<int>(r.x0 * 2); x < static_cast<int>(r.x1 * 2); ++x) {
+					COLORREF c = GetPixel(hdc, x, y);
+					s += 255 - (GetRValue(c) + GetGValue(c) + GetBValue(c)) / 3;
+				}
+			SelectObject(hdc, old); DeleteDC(hdc);
+			return s;
+		};
+		const PageRectPt box{ 100, 300, 400, 500 }; // y-down page space
+		// A point on empty paper (no text/lines) inside the box, off the lines.
+		const float offX = 130, offY = 470;
+		long long inkBefore = inkIn(doc, { 90, 290, 410, 510 });
+		check(doc.addStrikeLines(0, box, RGB(255, 0, 0), 3.0f, kStrikeInvertedZ, e), "addStrikeLines");
+		check(dark(doc, 250, 400) > 40, "diagonal passes through the middle of the box");
+		check(dark(doc, 250, 300) > 40 && dark(doc, 250, 500) > 40, "top and bottom lines are drawn");
+		check(inkIn(doc, { 90, 290, 410, 510 }) > inkBefore + 2000, "more ink on the page after adding");
+
+		AnnotInfo onLine = doc.annotAt(0, { 250, 400 });
+		check(onLine.kind == AnnotKind::Stamp && onLine.strike && std::fabs(onLine.strikeWidth - 3.0f) < 0.01f, "hit on a line selects the strike (width kept)");
+		AnnotInfo offLine = doc.annotAt(0, { offX, offY });
+		check(!offLine.strike, "a point inside the box but off the lines is NOT the strike (text underneath stays clickable)");
+
+		// Resize to a wide, short box: the line must keep its 3pt thickness.
+		const PageRectPt shortBox{ 100, 300, 400, 330 };
+		check(doc.setAnnotRect(0, onLine.index, shortBox, e), "setAnnotRect (resize to a short box)");
+		AnnotInfo re = doc.annotAt(0, { 250, 315 });
+		check(re.strike && std::fabs(re.rect.y1 - re.rect.y0 - 30.0f) < 0.5f, "strike has the new size");
+		// Vertical ink across the top line (x=300): 3pt at 2x = 6px thick, stretched would be ~1px or 40px.
+		{
+			PageBitmap pb = doc.renderPage(0, 2.0f);
+			HDC hdc = CreateCompatibleDC(nullptr);
+			HGDIOBJ old = SelectObject(hdc, pb.hbmp);
+			int thick = 0;
+			for (int y = 590; y < 640; ++y) { // around page y=300..320 at 2x, top line at y=300
+				COLORREF c = GetPixel(hdc, 200 * 2 + 300, y); // x = 500 (page 250) is off the diagonal near the top
+				if (GetRValue(c) > 150 && GetGValue(c) < 100) ++thick;
+			}
+			SelectObject(hdc, old); DeleteDC(hdc);
+			std::printf("  top line is %d px thick at 2x (3pt = 6px expected)\n", thick);
+			check(thick >= 5 && thick <= 8, "line width preserved after resize (not stretched)");
+		}
+		AnnotInfo oldSpot = doc.annotAt(0, { 250, 480 });
+		check(!oldSpot.strike, "nothing left at the old location");
+
+		// Save, reopen, and check it all persisted.
+		if (!doc.save(output, false, e)) { std::printf("save FAILED: %s\n", e.c_str()); return 4; }
+		PdfDocument doc2;
+		if (!doc2.open(output, e, npw)) { std::printf("reopen FAILED: %s\n", e.c_str()); return 5; }
+		AnnotInfo again = doc2.annotAt(0, { 250, 315 });
+		check(again.strike && std::fabs(again.strikeWidth - 3.0f) < 0.01f, "strike survives save + reopen");
+		check(dark(doc2, 250, 300) > 40, "still drawn after reopen");
+		// Resizing a reopened one still redraws (key + colour persisted).
+		check(doc2.setAnnotRect(0, again.index, { 100, 300, 300, 420 }, e), "resize after reopen");
+		check(dark(doc2, 200, 360) > 40, "diagonal redrawn through the new middle");
+		// A copy stays a strike.
+		check(doc2.duplicateAnnot(0, again.index, 0, { 100, 600, 300, 720 }, e), "duplicate");
+		AnnotInfo cp = doc2.annotAt(0, { 200, 660 });
+		check(cp.strike, "the copy is still a strike-out");
+		// ---- Designs: segment generator, per-shape hit-testing, in-place restyle ----
+		check(StrikeSegments(kStrikeInvertedZ, 300, 120, 2).size() == 3 && StrikeSegments(kStrikeZ, 300, 120, 2).size() == 3, "Z / inverted Z are three lines");
+		check(StrikeSegments(kStrikeStraight, 300, 120, 2).size() == 1 && StrikeSegments(kStrikeLine, 300, 120, 2).size() == 1 &&
+			StrikeSegments(kStrikeLineUp, 300, 120, 2).size() == 1, "single line designs are one line");
+		check(StrikeSegments(kStrikeHorizontal, 300, 120, 2).size() == 9, "horizontal rows follow the box height (9 in 120pt)");
+		check(StrikeSegments(kStrikeHorizontal, 300, 6, 2).size() == 1, "a thin box gets one horizontal line");
+		check(StrikeSegments(kStrikeVertical, 300, 120, 2).size() == 22 && StrikeSegments(kStrikeVertical, 150, 120, 2).size() == 12,
+			"vertical columns follow the box width");
+		{
+			const PageRectPt b2{ 100, 100, 400, 220 };
+			check(doc2.addStrikeLines(0, b2, RGB(0, 0, 0), 2.0f, kStrikeZ, e), "add Z");
+			AnnotInfo z = doc2.annotAt(0, { 325, 130 });
+			check(z.strike && z.strikeShape == kStrikeZ, "Z: diagonal runs top-right to bottom-left");
+			check(!doc2.annotAt(0, { 175, 130 }).strike, "Z: nothing where the inverted diagonal would be");
+			check(doc2.restyleStrike(0, z.index, kStrikeInvertedZ, kStrikeKeepColor, 0.0f, e), "restyle Z -> inverted Z");
+			check(doc2.annotAt(0, { 175, 130 }).strike && !doc2.annotAt(0, { 325, 130 }).strike, "inverted Z after restyle");
+			check(doc2.restyleStrike(0, z.index, kStrikeHorizontal, kStrikeKeepColor, 0.0f, e), "restyle -> horizontal lines");
+			check(doc2.annotAt(0, { 250, 160 }).strike && !doc2.annotAt(0, { 250, 167 }).strike, "horizontal rows are on lines, not between them");
+			check(doc2.restyleStrike(0, z.index, kStrikeVertical, kStrikeKeepColor, 0.0f, e), "restyle -> vertical lines");
+			check(doc2.annotAt(0, { 101, 150 }).strike && !doc2.annotAt(0, { 108, 150 }).strike, "vertical columns are on lines, not between them");
+			check(doc2.restyleStrike(0, z.index, -1, RGB(0, 0, 255), 6.0f, e), "restyle width + colour");
+			AnnotInfo w6 = doc2.annotAt(0, { 101, 150 });
+			check(w6.strike && std::fabs(w6.strikeWidth - 6.0f) < 0.01f && w6.strikeShape == kStrikeVertical, "width changed, design kept");
+			check(doc2.restyleStrike(0, z.index, kStrikeStraight, kStrikeKeepColor, 0.0f, e), "restyle -> single straight line");
+			check(doc2.annotAt(0, { 250, 160 }).strike && !doc2.annotAt(0, { 250, 130 }).strike, "straight line runs through the middle only");
+			// Resize a horizontal set: row count follows, width stays.
+			check(doc2.restyleStrike(0, z.index, kStrikeHorizontal, kStrikeKeepColor, 0.0f, e), "back to horizontal");
+			check(doc2.setAnnotRect(0, z.index, { 100, 100, 400, 340 }, e), "resize horizontal set taller");
+			check(doc2.annotAt(0, { 250, 100 + 1 + 3 + 0.0f }).strike || doc2.annotAt(0, { 250, 101 }).strike, "top row still on the top edge");
+			check(StrikeSegments(kStrikeHorizontal, 300, 240, 6).size() > 9, "more rows in a taller box");
+			// The design survives save + reopen and a duplicate.
+			check(doc2.duplicateAnnot(0, z.index, 0, { 100, 400, 400, 640 }, e), "duplicate the horizontal set");
+			check(doc2.annotAt(0, { 250, 407 }).strike || doc2.annotAt(0, { 250, 401 }).strike, "the copy keeps its horizontal design");
+		}
+		std::printf("\n--striketest failures: %d\n", failures);
+		return failures == 0 ? 0 : 1;
+	}
+
 	// --renderpng mode: renders page argv[4] (default 0) at 2x to <output>.
 	if (argc > 3 && wcscmp(argv[3], L"--renderpng") == 0) {
 		Gdiplus::GdiplusStartupInput gdipIn;

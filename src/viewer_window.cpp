@@ -793,7 +793,7 @@ public:
 	int viewRotation() const { return viewRotation_; }
 
 	// Annotation tools
-	enum class Tool { Select, Highlight, Draw, Erase, Text, Redact, Sign, EditText };
+	enum class Tool { Select, Highlight, Draw, Erase, Text, Redact, Sign, EditText, Strike };
 	void setTool(Tool t) {
 		if (inlineEdit_) commitInlineEdit(true);
 		bool wasSign = tool_ == Tool::Sign;
@@ -879,10 +879,14 @@ public:
 			InvalidateRect(inlineEdit_, nullptr, TRUE);
 		} else {
 			activeColor() = c;
+			restyleSelectedStrike(-1, static_cast<unsigned long>(c), 0.0f);
 		}
 	}
 	COLORREF color() { return (inlineEdit_ && inlineShowPopup_) ? textColor_ : activeColor(); }
-	void setPenWidth(float w) { penWidth_ = w; }
+	void setPenWidth(float w) { penWidth_ = w; restyleSelectedStrike(-1, kStrikeKeepColor, w); }
+	// Strike-out design for new lines; also restyles a selected strike-out in place.
+	void setStrikeShape(int s) { strikeShape_ = s; restyleSelectedStrike(s, kStrikeKeepColor, 0.0f); }
+	int strikeShape() const { return strikeShape_; }
 	void setOpacity(float o) { opacity_ = o; }
 	void setRedactBoxWhite(bool white) { redactBoxWhite_ = white; }
 
@@ -1205,6 +1209,19 @@ private:
 	// it -- a stretched signature reads as fake -- while edge handles are
 	// deliberately free, for the rare case someone wants to squash one.
 	float stampSelAspect_ = 1.0f;
+	bool stampSelStrike_ = false; // the selected stamp is strike-out lines: free resize, kept inside the page
+	int strikeShape_ = kStrikeInvertedZ;   // design used for new strike-outs (mirrors the options-bar combo)
+
+	// Hold Space (canvas focused, not typing) to get a hand and drag the page
+	// around -- the way to move a zoomed-in page without the scrollbars.
+	bool spaceHeld_ = false;
+	bool panning_ = false;
+	int panLastX_ = 0, panLastY_ = 0;
+	void panBy(int dx, int dy);
+	void endPan();
+	void setSpaceHeld(bool held);
+	void updateCursorNow();                  // re-send WM_SETCURSOR (cursor changed without a mouse move)
+	bool onStampBorder(int mx, int my);      // pointer on the selected stamp's outline (grab to move)
 	bool stampSelected() const { return stampSelIndex_ >= 0; }
 	// Ctrl+C / Ctrl+V on a selected signature. The "clipboard" is deliberately
 	// in-document (source page + annotation index + size) rather than the
@@ -1219,6 +1236,9 @@ private:
 	int lastMouseX_ = 0, lastMouseY_ = 0;
 	void selectStamp(int page, const AnnotInfo& ai);
 	void clearStampSelection();
+	// Redraws the selected strike-out with a new design/colour/width (shape<0, colour
+	// kStrikeKeepColor, width<=0 = unchanged). No-op unless a strike-out is selected.
+	void restyleSelectedStrike(int shape, unsigned long color, float width);
 	void commitStampRect();
 	void deleteSelectedStamp();
 
@@ -1979,6 +1999,13 @@ private:
 	// Box color applyRedactionsCmd() uses; toggled by redactColorBtn_.
 	bool redactWhiteBox_ = false;
 
+	// Strike Out options bar -- shown whenever the active tool is Strike Out.
+	HWND strikeLabel_ = nullptr;
+	HWND strikeShapeCombo_ = nullptr;
+	HWND strikeDone_ = nullptr;
+	bool strikeBarVisible_ = false;
+	int strikeBarH_ = 0;
+
 	// Print side panel -- replaces the native print dialog. Right-docked
 	// (canvas shrinks to make room, see layout()); settings changes drive
 	// CanvasView's print-preview mode live (see updatePrintPreviewFromPanel).
@@ -2568,9 +2595,193 @@ bool CanvasView::hitTestPage(int mx, int my, int& page, float& px, float& py) co
 	return test(currentPage_);
 }
 
+namespace {
+
+// Illustrator-style grab cursors, drawn at runtime: an open palm while Space is
+// held, a closed fist while dragging. Rendered 8x oversized with GDI on a key
+// colour, then box-filtered down to a 32-bit alpha cursor so the edges are smooth.
+HCURSOR MakeHandCursor(bool closed)
+{
+	const int size = std::max(32, GetSystemMetrics(SM_CXCURSOR));
+	const int S = 8, W = size * S;
+	BITMAPINFO bi = {};
+	bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
+	bi.bmiHeader.biWidth = W;
+	bi.bmiHeader.biHeight = -W; // top-down
+	bi.bmiHeader.biPlanes = 1;
+	bi.bmiHeader.biBitCount = 32;
+	bi.bmiHeader.biCompression = BI_RGB;
+	void* bigBits = nullptr;
+	HDC dc = CreateCompatibleDC(nullptr);
+	HBITMAP big = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bigBits, nullptr, 0);
+	if (!big || !bigBits) { DeleteDC(dc); return LoadCursor(nullptr, IDC_HAND); }
+	HGDIOBJ oldBmp = SelectObject(dc, big);
+	HBRUSH keyBr = CreateSolidBrush(RGB(255, 0, 255)); // transparent key
+	RECT all = { 0, 0, W, W };
+	FillRect(dc, &all, keyBr);
+	DeleteObject(keyBr);
+
+	const float u = W / 32.0f; // one design unit in oversized pixels
+	auto P = [&](float v) { return static_cast<int>(std::lround(v * u)); };
+	struct RR { float x0, y0, x1, y1, r; };
+	std::vector<RR> shapes;
+	float tx0, ty0, tx1, ty1, tw = 0; // thumb as a thick round-capped line (open hand)
+	std::vector<RR> seps;             // finger separators (thin lines, y0..y1 at x0)
+	if (!closed) {
+		shapes = { { 8, 15, 24, 28, 4 }, { 8.5f, 5.5f, 12.3f, 18, 1.9f }, { 12.5f, 3, 16.3f, 18, 1.9f },
+			{ 16.5f, 4.5f, 20.3f, 18, 1.9f }, { 20.5f, 7.5f, 24, 19, 1.8f } };
+		tx0 = 9.5f; ty0 = 22; tx1 = 5; ty1 = 15.5f; tw = 3.6f;
+		seps = { { 12.4f, 8, 0, 17, 0 }, { 16.4f, 6, 0, 17, 0 }, { 20.4f, 9, 0, 17, 0 } };
+	} else {
+		shapes = { { 7, 15, 25, 27.5f, 5 }, { 8, 11, 12.2f, 18, 2 }, { 12.4f, 10, 16.6f, 18, 2 },
+			{ 16.8f, 10.5f, 21, 18, 2 }, { 21.2f, 11.5f, 25, 18, 2 }, { 8.5f, 20, 17, 24.5f, 2.2f } };
+		seps = { { 12.3f, 13, 0, 18, 0 }, { 16.7f, 12, 0, 18, 0 }, { 21.1f, 13, 0, 18, 0 } };
+	}
+	for (int pass = 0; pass < 2; ++pass) { // pass 0: black outline silhouette, pass 1: white fill
+		const COLORREF col = pass == 0 ? RGB(0, 0, 0) : RGB(255, 255, 255);
+		HBRUSH br = CreateSolidBrush(col);
+		HPEN pen = pass == 0 ? CreatePen(PS_SOLID, P(2.4f), col) : static_cast<HPEN>(GetStockObject(NULL_PEN));
+		HGDIOBJ ob = SelectObject(dc, br), op = SelectObject(dc, pen);
+		for (const RR& s : shapes) {
+			int d = P(s.r * 2);
+			RoundRect(dc, P(s.x0), P(s.y0), P(s.x1), P(s.y1), d, d);
+		}
+		SelectObject(dc, ob); SelectObject(dc, op);
+		if (pass == 0) DeleteObject(pen);
+		DeleteObject(br);
+		if (tw > 0) {
+			HPEN tp = CreatePen(PS_SOLID, P(pass == 0 ? tw + 2.4f : tw), col);
+			HGDIOBJ o = SelectObject(dc, tp);
+			MoveToEx(dc, P(tx0), P(ty0), nullptr); LineTo(dc, P(tx1), P(ty1));
+			SelectObject(dc, o); DeleteObject(tp);
+		}
+	}
+	HPEN sp = CreatePen(PS_SOLID, std::max(1, P(0.9f)), RGB(0, 0, 0));
+	HGDIOBJ os = SelectObject(dc, sp);
+	for (const RR& s : seps) { MoveToEx(dc, P(s.x0), P(s.y0), nullptr); LineTo(dc, P(s.x0), P(s.y1)); }
+	SelectObject(dc, os); DeleteObject(sp);
+	GdiFlush();
+
+	// Box-filter down into the cursor's 32-bit colour bitmap.
+	BITMAPINFO bo = bi;
+	bo.bmiHeader.biWidth = size;
+	bo.bmiHeader.biHeight = -size;
+	void* outBits = nullptr;
+	HBITMAP color = CreateDIBSection(dc, &bo, DIB_RGB_COLORS, &outBits, nullptr, 0);
+	HCURSOR result = nullptr;
+	if (color && outBits) {
+		const uint32_t* src = static_cast<const uint32_t*>(bigBits);
+		uint32_t* dst = static_cast<uint32_t*>(outBits);
+		for (int y = 0; y < size; ++y)
+			for (int x = 0; x < size; ++x) {
+				int opaque = 0, gray = 0;
+				for (int sy = 0; sy < S; ++sy)
+					for (int sx = 0; sx < S; ++sx) {
+						uint32_t p = src[(y * S + sy) * W + x * S + sx] & 0xFFFFFF;
+						if (p == 0xFF00FF) continue; // key colour
+						++opaque;
+						gray += p & 0xFF;
+					}
+				const int n = S * S;
+				uint32_t a = static_cast<uint32_t>(opaque * 255 / n);
+				uint32_t c = static_cast<uint32_t>(gray / n); // premultiplied
+				dst[y * size + x] = (a << 24) | (c << 16) | (c << 8) | c;
+			}
+		std::vector<BYTE> zeros(static_cast<size_t>((size + 15) / 16) * 2 * size, 0);
+		HBITMAP mask = CreateBitmap(size, size, 1, 1, zeros.data());
+		ICONINFO ii = {};
+		ii.fIcon = FALSE;
+		ii.xHotspot = ii.yHotspot = size / 2;
+		ii.hbmMask = mask;
+		ii.hbmColor = color;
+		result = CreateIconIndirect(&ii);
+		if (mask) DeleteObject(mask);
+	}
+	if (color) DeleteObject(color);
+	SelectObject(dc, oldBmp);
+	DeleteObject(big);
+	DeleteDC(dc);
+	return result ? result : LoadCursor(nullptr, IDC_HAND);
+}
+
+HCURSOR HandCursor(bool closed)
+{
+	static HCURSOR open = MakeHandCursor(false), fist = MakeHandCursor(true);
+	return closed ? fist : open;
+}
+
+} // namespace
+
+// Moves the view so the page follows the pointer by (dx, dy) pixels.
+void CanvasView::panBy(int dx, int dy)
+{
+	const int ox = scrollX_, oy = scrollY_;
+	scrollAnimX_ = scrollAnimY_ = false; // a drag interrupts any in-flight animation
+	scrollX_ -= dx;
+	scrollY_ -= dy;
+	clampScroll();
+	if (scrollX_ == ox && scrollY_ == oy) return;
+	updateScrollbars();
+	invalidate();
+	if (inlineEdit_) positionInlineEdit();
+	else if (stampSelected()) positionResizeHandles(); // selected stamp's handles track the page too
+}
+
+void CanvasView::endPan()
+{
+	if (!panning_) return;
+	panning_ = false;
+	if (GetCapture() == hwnd_) ReleaseCapture();
+	updateCursorNow(); // fist -> open palm
+	updateStatus(); // also updates currentPage_ from scrollY_ in Continuous mode
+	if (mode_ == Mode::Continuous && thumbs_) thumbs_->setCurrent(currentPage_);
+}
+
+void CanvasView::setSpaceHeld(bool held)
+{
+	if (spaceHeld_ == held) return;
+	spaceHeld_ = held;
+	if (!held) endPan();
+	updateCursorNow(); // right now rather than at the next mouse move
+}
+
+void CanvasView::updateCursorNow()
+{
+	POINT pt; GetCursorPos(&pt);
+	if (hwnd_ && (GetCapture() == hwnd_ || WindowFromPoint(pt) == hwnd_))
+		SendMessageW(hwnd_, WM_SETCURSOR, reinterpret_cast<WPARAM>(hwnd_), MAKELPARAM(HTCLIENT, WM_MOUSEMOVE));
+}
+
+// The dotted outline of the selected signature / strike-out is a move grip: a
+// band a few pixels either side of it (the corner/edge resize handles sit on
+// top and win where they overlap).
+bool CanvasView::onStampBorder(int mx, int my)
+{
+	if (!stampSelected() || inlineEdit_ || !doc_ || printPreviewActive_) return false;
+	if (!actsLikeSelect() && tool_ != Tool::Strike) return false;
+	int sx, sy;
+	if (!pageScreenOrigin(stampSelPage_, sx, sy)) return false;
+	const float sc = effScale();
+	const int x0 = sx + static_cast<int>(stampSelRect_.x0 * sc), y0 = sy + static_cast<int>(stampSelRect_.y0 * sc);
+	const int x1 = sx + static_cast<int>(stampSelRect_.x1 * sc), y1 = sy + static_cast<int>(stampSelRect_.y1 * sc);
+	const int tol = Scale(5, dpi_);
+	const bool outer = mx >= x0 - tol && mx <= x1 + tol && my >= y0 - tol && my <= y1 + tol;
+	const bool inner = mx > x0 + tol && mx < x1 - tol && my > y0 + tol && my < y1 - tol;
+	return outer && !inner;
+}
+
+
 void CanvasView::onLButtonDown(int mx, int my)
 {
 	if (printPreviewActive_) return; // preview is read-only -- no selecting/drawing/form-filling
+	if (spaceHeld_ && doc_ && doc_->isOpen()) { // Space held: this press drags the page, whatever the tool
+		SetFocus(hwnd_);
+		panning_ = true;
+		panLastX_ = mx; panLastY_ = my;
+		SetCapture(hwnd_);
+		updateCursorNow(); // open palm -> fist
+		return;
+	}
 	// A real mouse click can only reach the canvas's own WM_LBUTTONDOWN when
 	// it lands outside the inline edit control (clicks inside go straight to
 	// that child window). So if a free-text box is being edited, this click
@@ -2610,6 +2821,21 @@ void CanvasView::onLButtonDown(int mx, int my)
 
 	int page; float px, py;
 	if (!hitTestPage(mx, my, page, px, py)) return;
+
+	// Pressing on the selected stamp's dotted outline grabs it to move.
+	if (onStampBorder(mx, my)) { beginMove(mx, my); return; }
+
+	// Strike tool: pressing ON the lines of an existing strike-out grabs it
+	// (select + move; its handles resize it) instead of starting a new one.
+	if (tool_ == Tool::Strike) {
+		AnnotInfo hit = doc_->annotAt(page, { px, py });
+		if (hit.kind == AnnotKind::Stamp && hit.strike) {
+			if (!stampSelected() || stampSelIndex_ != hit.index || stampSelPage_ != page)
+				selectStamp(page, hit);
+			beginMove(mx, my);
+			return;
+		}
+	}
 
 	// A mark-making click starts something fresh, so a leftover signature
 	// selection would just leave stale handles floating over the page. (The
@@ -2677,6 +2903,7 @@ void CanvasView::onMouseMove(int mx, int my)
 	}
 	lastMouseX_ = mx; // where a Ctrl+V would land
 	lastMouseY_ = my;
+	if (panning_) { panBy(mx - panLastX_, my - panLastY_); panLastX_ = mx; panLastY_ = my; return; }
 	if (activeResizeDir_ >= 0) { updateResize(mx, my); return; }
 	if (selDragging_) {
 		int page; float px, py;
@@ -2718,6 +2945,7 @@ void CanvasView::onMouseMove(int mx, int my)
 
 void CanvasView::onLButtonUp(int mx, int my)
 {
+	if (panning_) { endPan(); return; }
 	if (activeResizeDir_ >= 0) { endResize(); return; }
 	if (selDragging_) {
 		selDragging_ = false;
@@ -2753,6 +2981,35 @@ void CanvasView::onLButtonUp(int mx, int my)
 		PageRectPt rectPt{ std::min(x0, x1), std::min(y0, y1), std::max(x0, x1), std::max(y0, y1) };
 		if (rectPt.x1 - rectPt.x0 > 2 && rectPt.y1 - rectPt.y0 > 2) {
 			if (doc_->addRedaction(dragPage_, rectPt, err)) changed = true;
+		}
+	} else if (tool_ == Tool::Strike) {
+		float x0, y0, x1, y1;
+		toPage(dragStartX_, dragStartY_, x0, y0);
+		toPage(mx, my, x1, y1);
+		PageRectPt b = doc_->pageBound(dragPage_);
+		PageRectPt rectPt{ std::min(x0, x1), std::min(y0, y1), std::max(x0, x1), std::max(y0, y1) };
+		if (rectPt.x1 - rectPt.x0 < 8 && rectPt.y1 - rectPt.y0 < 8) {
+			// A plain click: drop a default-sized one with its corner at the click.
+			rectPt = { x0, y0, x0 + 180.0f, y0 + 70.0f };
+		} else {
+			// Never a degenerate sliver: keep at least a few points each way.
+			if (rectPt.x1 - rectPt.x0 < 10) rectPt.x1 = rectPt.x0 + 10;
+			if (rectPt.y1 - rectPt.y0 < 4) rectPt.y1 = rectPt.y0 + 4;
+		}
+		// Slide it back inside the page, then trim whatever still overhangs.
+		float w = rectPt.x1 - rectPt.x0, h = rectPt.y1 - rectPt.y0;
+		rectPt.x0 = std::clamp(rectPt.x0, b.x0, std::max(b.x0, b.x1 - w)); rectPt.x1 = std::min(b.x1, rectPt.x0 + w);
+		rectPt.y0 = std::clamp(rectPt.y0, b.y0, std::max(b.y0, b.y1 - h)); rectPt.y1 = std::min(b.y1, rectPt.y0 + h);
+		if (doc_->addStrikeLines(dragPage_, rectPt, drawColor_, penWidth_, strikeShape_, err)) {
+			changed = true;
+			// Select it straight away so the handles are there to resize with.
+			// It's the newest annotation on the page, i.e. the last in the list.
+			std::vector<AnnotInfo> annots = doc_->pageAnnots(dragPage_);
+			for (size_t i = annots.size(); i-- > 0;) {
+				if (annots[i].kind == AnnotKind::Stamp && annots[i].strike) { selectStamp(dragPage_, annots[i]); break; }
+			}
+		} else {
+			MessageBoxW(hwnd_, L"Could not add the lines to this page.", L"Strike Out", MB_OK | MB_ICONWARNING);
 		}
 	} else if (tool_ == Tool::Draw) {
 		std::vector<std::vector<PagePointF>> strokes{ curStroke_ };
@@ -2847,10 +3104,27 @@ void CanvasView::selectStamp(int page, const AnnotInfo& ai)
 	stampSelRect_ = ai.rect;
 	float w = std::max(1.0f, ai.rect.x1 - ai.rect.x0);
 	stampSelAspect_ = (ai.rect.y1 - ai.rect.y0) / w;
+	stampSelStrike_ = ai.strike;
 	resizeTarget_ = ResizeTarget::Stamp;
 	createResizeHandles();
 	positionResizeHandles();
 	invalidate();
+	// Picking an existing strike-out shows its design in the options bar.
+	if (ai.strike && ai.strikeShape != strikeShape_) {
+		strikeShape_ = ai.strikeShape;
+		if (onChanged_) onChanged_();
+	}
+}
+
+void CanvasView::restyleSelectedStrike(int shape, unsigned long color, float width)
+{
+	if (!stampSelected() || !stampSelStrike_ || !doc_ || !doc_->isOpen()) return;
+	if (tool_ != Tool::Strike && tool_ != Tool::Select) return;
+	std::string err;
+	if (!doc_->restyleStrike(stampSelPage_, stampSelIndex_, shape, color, width, err)) return;
+	invalidatePage(stampSelPage_);
+	invalidate();
+	if (onChanged_) onChanged_();
 }
 
 void CanvasView::clearStampSelection()
@@ -2858,6 +3132,7 @@ void CanvasView::clearStampSelection()
 	if (!stampSelected()) return;
 	stampSelPage_ = -1;
 	stampSelIndex_ = -1;
+	stampSelStrike_ = false;
 	if (resizeTarget_ == ResizeTarget::Stamp) {
 		resizeTarget_ = ResizeTarget::None;
 		// Only tear the handles down if the inline editor isn't using them.
@@ -2885,7 +3160,7 @@ void CanvasView::commitStampRect()
 	// remember it against the saved signature -- resize once, then every
 	// later placement matches without touching the handles again.
 	float newH = stampSelRect_.y1 - stampSelRect_.y0;
-	if (newH > 1.0f) {
+	if (newH > 1.0f && !stampSelStrike_) { // strike-out lines aren't signatures: leave the drop size alone
 		sigDropHeightPt_ = newH;
 		if (onSignatureResized_) onSignatureResized_(newH);
 	}
@@ -3985,14 +4260,16 @@ void CanvasView::updateResize(int mx, int my)
 	if (activeResizeDir_ < 0) return;
 	float px = resizeBound_.x0 + (mx - resizeOrgX_) / resizeScale_;
 	float py = resizeBound_.y0 + (my - resizeOrgY_) / resizeScale_;
-	constexpr float kMinW = 20.0f, kMinH = 12.0f;
+	const bool strike = resizeTarget_ == ResizeTarget::Stamp && stampSelStrike_;
+	// Strike-out lines may be any shape, down to a thin one-line strip.
+	const float kMinW = strike ? 10.0f : 20.0f, kMinH = strike ? 4.0f : 12.0f;
 	PageRectPt r = *activeResizeRect();
 	// A stamp is an image: stretching it independently on both axes makes a
 	// signature look obviously fabricated, so the four CORNER handles drive
 	// width and derive height from the aspect captured at selection time.
 	// Edge handles stay free-form (both targets), so squashing is still
 	// possible if someone actually wants it.
-	bool lockAspect = resizeTarget_ == ResizeTarget::Stamp &&
+	bool lockAspect = resizeTarget_ == ResizeTarget::Stamp && !stampSelStrike_ &&
 		(activeResizeDir_ == kResizeNW || activeResizeDir_ == kResizeNE ||
 		 activeResizeDir_ == kResizeSW || activeResizeDir_ == kResizeSE);
 	switch (activeResizeDir_) {
@@ -4019,6 +4296,19 @@ void CanvasView::updateResize(int mx, int my)
 		bool anchorTop = activeResizeDir_ == kResizeSW || activeResizeDir_ == kResizeSE;
 		if (anchorTop) r.y1 = r.y0 + h;
 		else r.y0 = r.y1 - h;
+	}
+	if (strike) {
+		// Keep the lines inside the page: a move slides the whole box back in,
+		// a resize stops at the page edge.
+		const PageRectPt& b = resizeBound_;
+		if (activeResizeDir_ == kResizeMove) {
+			float w = r.x1 - r.x0, h = r.y1 - r.y0;
+			r.x0 = std::clamp(r.x0, b.x0, std::max(b.x0, b.x1 - w)); r.x1 = r.x0 + w;
+			r.y0 = std::clamp(r.y0, b.y0, std::max(b.y0, b.y1 - h)); r.y1 = r.y0 + h;
+		} else {
+			r.x0 = std::max(r.x0, b.x0); r.y0 = std::max(r.y0, b.y0);
+			r.x1 = std::min(r.x1, b.x1); r.y1 = std::min(r.y1, b.y1);
+		}
 	}
 	*activeResizeRect() = r;
 	if (resizeTarget_ == ResizeTarget::Stamp) {
@@ -5074,6 +5364,30 @@ void CanvasView::onPaint()
 			Rectangle(mem, r.left, r.top, r.right, r.bottom);
 			SelectObject(mem, oldPen); SelectObject(mem, oldBr);
 			DeleteObject(pen);
+		} else if (tool_ == Tool::Strike) {
+			// Live preview: the three lines in the pen colour/width, plus a
+			// dotted outline of the box they fill.
+			RECT r = { std::min(dragStartX_, dragCurX_), std::min(dragStartY_, dragCurY_),
+				std::max(dragStartX_, dragCurX_), std::max(dragStartY_, dragCurY_) };
+			int wpen = std::max(1, static_cast<int>(std::lround(penWidth_ * dragScale_)));
+			HPEN pen = CreatePen(PS_SOLID, wpen, drawColor_);
+			HGDIOBJ oldPen = SelectObject(mem, pen);
+			{
+				const float sc = std::max(0.01f, dragScale_); // px per pt
+				const float wPt = (r.right - r.left) / sc, hPt = (r.bottom - r.top) / sc;
+				for (const StrikeSeg& s : StrikeSegments(strikeShape_, wPt, hPt, penWidth_)) {
+					MoveToEx(mem, r.left + static_cast<int>(std::lround(s.x0 * sc)), r.top + static_cast<int>(std::lround(s.y0 * sc)), nullptr);
+					LineTo(mem, r.left + static_cast<int>(std::lround(s.x1 * sc)), r.top + static_cast<int>(std::lround(s.y1 * sc)));
+				}
+			}
+			SelectObject(mem, oldPen);
+			DeleteObject(pen);
+			HPEN dot = CreatePen(PS_DOT, 1, RGB(40, 40, 40));
+			oldPen = SelectObject(mem, dot);
+			HGDIOBJ oldBr = SelectObject(mem, GetStockObject(NULL_BRUSH));
+			Rectangle(mem, r.left, r.top, r.right, r.bottom);
+			SelectObject(mem, oldPen); SelectObject(mem, oldBr);
+			DeleteObject(dot);
 		} else if (tool_ == Tool::Draw && curStroke_.size() > 1) {
 			int wpen = std::max(1, static_cast<int>(std::lround(penWidth_ * dragScale_)));
 			HPEN pen = CreatePen(PS_SOLID, wpen, drawColor_);
@@ -5382,6 +5696,26 @@ LRESULT CALLBACK CanvasView::Proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 	case WM_LBUTTONUP: self->onLButtonUp(GET_X_LPARAM(lp), GET_Y_LPARAM(lp)); return 0;
 	case WM_SETCURSOR:
 		if (LOWORD(lp) == HTCLIENT) {
+			if (self->spaceHeld_ && self->doc_ && self->doc_->isOpen()) { // Space held: open palm, fist while dragging
+				SetCursor(HandCursor(self->panning_));
+				return TRUE;
+			}
+			// Moving a selected signature / strike-out: four-way arrows while
+			// dragging it, over its dotted outline, and over the lines of a
+			// strike-out the Strike tool would grab.
+			if (self->activeResizeDir_ == kResizeMove) { SetCursor(LoadCursor(nullptr, IDC_SIZEALL)); return TRUE; }
+			if (self->doc_ && self->doc_->isOpen() && self->activeResizeDir_ < 0 && !self->selDragging_ && !self->dragging_) {
+				POINT pt; GetCursorPos(&pt); ScreenToClient(hwnd, &pt);
+				bool grab = self->onStampBorder(pt.x, pt.y);
+				if (!grab && self->tool_ == Tool::Strike) {
+					int pg; float px, py;
+					if (self->hitTestPage(pt.x, pt.y, pg, px, py)) {
+						AnnotInfo a = self->doc_->annotAt(pg, { px, py });
+						grab = a.kind == AnnotKind::Stamp && a.strike;
+					}
+				}
+				if (grab) { SetCursor(LoadCursor(nullptr, IDC_SIZEALL)); return TRUE; }
+			}
 			if (self->tool_ == Tool::EditText && self->doc_ && self->doc_->isOpen()) {
 				SetCursor(LoadCursor(nullptr, self->editHoverIdx_ >= 0 ? IDC_IBEAM : IDC_ARROW));
 				return TRUE;
@@ -5416,6 +5750,15 @@ LRESULT CALLBACK CanvasView::Proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 		// jump to the prev/next page -- IDM_GO_PREV/NEXT's VK_PRIOR/VK_NEXT
 		// accelerators were removed from app.rc so these reach here instead.
 		switch (wp) {
+		case VK_SPACE:
+			// Hold Space for the hand/drag-to-pan. Reaching here means the
+			// canvas itself has focus, so no text field (inline edit box,
+			// search, page box) is being typed into and loses its space.
+			if (!self->inlineEdit_ && !self->printPreviewActive_ && self->doc_ && self->doc_->isOpen()) {
+				self->setSpaceHeld(true); // auto-repeat just re-asserts it
+				return 0;
+			}
+			break;
 		case VK_UP:    self->onVScroll(SB_LINEUP); return 0;
 		case VK_DOWN:  self->onVScroll(SB_LINEDOWN); return 0;
 		case VK_LEFT:  self->onHScroll(SB_LINELEFT); return 0;
@@ -5446,6 +5789,14 @@ LRESULT CALLBACK CanvasView::Proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 			if (self->stampSelected()) { self->deleteSelectedStamp(); return 0; }
 			break;
 		}
+		break;
+	case WM_KEYUP:
+		if (wp == VK_SPACE && self->spaceHeld_) { self->setSpaceHeld(false); return 0; }
+		break;
+	case WM_KILLFOCUS:
+		// Focus moved elsewhere (a text box, another window): the key-up will
+		// never arrive here, so don't stay stuck in hand mode.
+		self->setSpaceHeld(false);
 		break;
 	case WM_CTLCOLOREDIT:
 		if (self->inlineEdit_ && reinterpret_cast<HWND>(lp) == self->inlineEdit_ && self->inlinePdfText_) {
@@ -6819,6 +7170,16 @@ void DrawRedactTool(Gdiplus::Graphics& g, float s)
 	g.FillRectangle(&black, s * 0.16f, s * 0.42f, s * 0.68f, s * 0.20f);
 }
 
+// The "Z" of strike-out lines: a bar along the top, a diagonal, a bar along
+// the bottom -- the mark clerks draw over a section that doesn't apply.
+void DrawStrikeTool(Gdiplus::Graphics& g, float s)
+{
+	IconPen p(g, s);
+	p.line(0.16f, 0.26f, 0.84f, 0.26f);
+	p.line(0.16f, 0.26f, 0.84f, 0.74f);
+	p.line(0.16f, 0.74f, 0.84f, 0.74f);
+}
+
 // A small toolbox silhouette (body + arched handle + seam line) for the
 // Tools popup-menu button (Organize/Merge/Split/Resize/Flatten/Compress).
 void DrawToolsMenu(Gdiplus::Graphics& g, float s)
@@ -7191,6 +7552,7 @@ const std::vector<icons::DrawFn>& ToolbarIconDrawFns()
 		icons::DrawSignTool,
 		icons::DrawEditTextTool,
 		icons::DrawOcrTool,
+		icons::DrawStrikeTool,
 	};
 	return fns;
 }
@@ -7259,7 +7621,7 @@ void FrameWindow::createChildren()
 	int iOpen = 0, iSave = 1, iSaveAs = 2, iPrint = 3, iFind = 4, iSelect = 5, iHighlight = 6,
 		iDraw = 7, iText = 8, iRedact = 9, iColor = 10, iWidth = 11, iOpacity = 12,
 		iZoomOut = 13, iZoomIn = 14, iFitWidth = 15, iFitPage = 16, iTools = 17, iThemeToggle = 18,
-		iErase = 19, iRotate = 20, iSign = 21, iEditText = 22, iOcr = 23;
+		iErase = 19, iRotate = 20, iSign = 21, iEditText = 22, iOcr = 23, iStrike = 24;
 
 	auto addStr = [&](const wchar_t* s) -> INT_PTR {
 		wchar_t buf[64]; wcscpy_s(buf, s);
@@ -7323,13 +7685,14 @@ void FrameWindow::createChildren()
 	// Grouped left-to-right like Edge's PDF toolbar: annotation tools first,
 	// then zoom/fit/page, then file actions on the right.
 	radioBtn(IDM_TOOL_SELECT, iSelect, L"Select");
-	radioBtn(IDM_TOOL_HIGHLIGHT, iHighlight, L"Highlight");
 	radioBtn(IDM_TOOL_DRAW, iDraw, L"Draw");
 	radioBtn(IDM_TOOL_ERASE, iErase, L"Erase");
 	radioBtn(IDM_TOOL_TEXT, iText, L"Add Text");
 	radioBtn(IDM_TOOL_EDITTEXT, iEditText, L"Edit Text — click the PDF's own text to change it");
+	radioBtn(IDM_TOOL_HIGHLIGHT, iHighlight, L"Highlight");
 	radioBtn(IDM_TOOL_SIGN, iSign, L"Sign — type or draw a signature, then click the page to place it");
 	radioBtn(IDM_TOOL_REDACT, iRedact, L"Redact");
+	radioBtn(IDM_TOOL_STRIKE, iStrike, L"Strike Out — drag a box to draw lines across a section that does not apply; resize them with the handles");
 	btn(IDM_TOOL_COLOR, iColor, L"Color");
 	btn(IDM_TOOL_WIDTH, iWidth, L"Line Width");
 	btn(IDM_TOOL_OPACITY, iOpacity, L"Opacity");
@@ -7562,6 +7925,29 @@ void FrameWindow::createChildren()
 	for (HWND h : { redactLabel_, redactApply_, redactClear_, redactColorBtn_, redactDone_ })
 		SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(guiFont), TRUE);
 	redactBarH_ = Scale(34, GetDpiForWindow(hwnd_));
+
+	// Strike Out options bar (hidden unless the active tool is Strike Out).
+	strikeLabel_ = CreateWindowExW(0, L"STATIC", L"Strike Out design:",
+		WS_CHILD | SS_CENTERIMAGE, 0, 0, 0, 0, hwnd_,
+		reinterpret_cast<HMENU>(IDC_STRIKE_LABEL), hInst_, nullptr);
+	strikeShapeCombo_ = CreateWindowExW(0, L"COMBOBOX", L"",
+		WS_CHILD | WS_VSCROLL | CBS_DROPDOWNLIST, 0, 0, 0, 0, hwnd_,
+		reinterpret_cast<HMENU>(IDC_STRIKE_SHAPE), hInst_, nullptr);
+	{
+		static const wchar_t* const kShapeNames[kStrikeShapeCount] = {
+			L"Inverted Z  (top, \\ diagonal, bottom)", L"Z  (top, / diagonal, bottom)",
+			L"Single straight line", L"Single diagonal line  \\", L"Single diagonal line  /",
+			L"Multiple horizontal lines", L"Multiple vertical lines" };
+		for (int i = 0; i < kStrikeShapeCount; ++i)
+			SendMessageW(strikeShapeCombo_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(kShapeNames[i]));
+		SendMessageW(strikeShapeCombo_, CB_SETCURSEL, kStrikeInvertedZ, 0);
+	}
+	strikeDone_ = CreateWindowExW(0, L"BUTTON", L"Done",
+		WS_CHILD | BS_PUSHBUTTON, 0, 0, 0, 0, hwnd_,
+		reinterpret_cast<HMENU>(IDC_STRIKE_DONE), hInst_, nullptr);
+	for (HWND h : { strikeLabel_, strikeShapeCombo_, strikeDone_ })
+		SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(guiFont), TRUE);
+	strikeBarH_ = Scale(34, GetDpiForWindow(hwnd_));
 
 	// Print side panel (hidden until File > Print). A vertical stack of
 	// plain native controls, same idiom as the horizontal bars above --
@@ -8216,6 +8602,19 @@ void FrameWindow::updateRedactBar()
 		EnableWindow(redactApply_, n > 0);
 		EnableWindow(redactClear_, n > 0);
 		SetWindowTextW(redactColorBtn_, redactWhiteBox_ ? L"Box Color: White" : L"Box Color: Black");
+	}
+	// Strike Out options bar shares this refresh point (it is called on every
+	// tool change and every document change).
+	{
+		bool showStrike = canvas_ && doc_ && doc_->isOpen() && doc_->isPdf() && canvas_->tool() == CanvasView::Tool::Strike;
+		strikeBarVisible_ = showStrike;
+		for (HWND h : { strikeLabel_, strikeShapeCombo_, strikeDone_ })
+			ShowWindow(h, showStrike ? SW_SHOW : SW_HIDE);
+		if (showStrike) {
+			int want = canvas_->strikeShape();
+			if (static_cast<int>(SendMessageW(strikeShapeCombo_, CB_GETCURSEL, 0, 0)) != want)
+				SendMessageW(strikeShapeCombo_, CB_SETCURSEL, want, 0);
+		}
 	}
 	layout();
 }
@@ -9559,6 +9958,20 @@ void FrameWindow::layout()
 		MoveWindow(redactLabel_, Scale(6, dpi), y, std::max(0, x - Scale(6, dpi)), h, TRUE);
 		top += redactBarH_;
 	}
+	if (strikeBarVisible_) {
+		int y = top + Scale(4, dpi);
+		int h = Scale(24, dpi);
+		int pad = Scale(6, dpi);
+		int doneW = Scale(60, dpi);
+		int lblW = Scale(120, dpi);
+		int comboW = std::min(Scale(300, dpi), std::max(0, fullW0 - pad * 4 - doneW - lblW));
+		int x = pad;
+		MoveWindow(strikeLabel_, x, y, lblW, h, TRUE); x += lblW + pad;
+		MoveWindow(strikeShapeCombo_, x, y, comboW, h * 9, TRUE); // extra height = dropdown list allowance
+		x += comboW + pad;
+		MoveWindow(strikeDone_, x, y, doneW, h, TRUE);
+		top += strikeBarH_;
+	}
 	int bottom = (rc.bottom - rc.top) - sbH;
 	int midH = std::max(0, bottom - top);
 
@@ -9902,10 +10315,11 @@ void FrameWindow::switchToTab(int idx)
 	case CanvasView::Tool::EditText: toolId = IDM_TOOL_EDITTEXT; break;
 	case CanvasView::Tool::Sign: toolId = IDM_TOOL_SIGN; break;
 	case CanvasView::Tool::Redact: toolId = IDM_TOOL_REDACT; break;
+	case CanvasView::Tool::Strike: toolId = IDM_TOOL_STRIKE; break;
 	default: break;
 	}
 	for (int b : { IDM_TOOL_SELECT, IDM_TOOL_HIGHLIGHT, IDM_TOOL_DRAW, IDM_TOOL_ERASE, IDM_TOOL_TEXT,
-		IDM_TOOL_EDITTEXT, IDM_TOOL_SIGN, IDM_TOOL_REDACT })
+		IDM_TOOL_EDITTEXT, IDM_TOOL_SIGN, IDM_TOOL_REDACT, IDM_TOOL_STRIKE })
 		SendMessageW(toolbar_, TB_CHECKBUTTON, b, MAKELPARAM(b == toolId, 0));
 	updateRedactBar();
 
@@ -10977,6 +11391,7 @@ void FrameWindow::onCommand(int id)
 	case IDC_REDACT_CLEAR: clearRedactions(); break;
 	case IDC_REDACT_COLOR: toggleRedactColor(); break;
 	case IDC_REDACT_DONE: selectTool(IDM_TOOL_SELECT); break;
+	case IDC_STRIKE_DONE: selectTool(IDM_TOOL_SELECT); break;
 	case IDM_TOOLS_MENU: showToolsMenu(); break;
 	case IDM_TOOLS_ORGANIZE: enterOrganizeMode({}); break;
 	case IDM_TOOLS_MERGE: doMerge(); break;
@@ -11023,6 +11438,7 @@ void FrameWindow::onCommand(int id)
 	case IDM_TOOL_TEXT:
 	case IDM_TOOL_EDITTEXT:
 	case IDM_TOOL_SIGN:
+	case IDM_TOOL_STRIKE:
 	case IDM_TOOL_REDACT: selectTool(id); break;
 	case IDM_TOOL_COLOR: chooseColor(); break;
 	case IDM_TOOL_WIDTH: chooseWidth(); break;
@@ -11072,11 +11488,12 @@ void FrameWindow::selectTool(int id)
 	case IDM_TOOL_EDITTEXT: t = CanvasView::Tool::EditText; break;
 	case IDM_TOOL_SIGN: t = CanvasView::Tool::Sign; break;
 	case IDM_TOOL_REDACT: t = CanvasView::Tool::Redact; break;
+	case IDM_TOOL_STRIKE: t = CanvasView::Tool::Strike; break;
 	default: t = CanvasView::Tool::Select; break;
 	}
 	if (canvas_) canvas_->setTool(t);
 	for (int b : { IDM_TOOL_SELECT, IDM_TOOL_HIGHLIGHT, IDM_TOOL_DRAW, IDM_TOOL_ERASE,
-		IDM_TOOL_TEXT, IDM_TOOL_EDITTEXT, IDM_TOOL_SIGN, IDM_TOOL_REDACT })
+		IDM_TOOL_TEXT, IDM_TOOL_EDITTEXT, IDM_TOOL_SIGN, IDM_TOOL_REDACT, IDM_TOOL_STRIKE })
 		SendMessageW(toolbar_, TB_CHECKBUTTON, b, MAKELPARAM(b == id, 0));
 	updateRedactBar();
 	// The signature panel IS the Sign tool's UI, so it follows the tool
@@ -11478,6 +11895,14 @@ LRESULT CALLBACK FrameWindow::Proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 		if (HIWORD(wp) == EN_CHANGE && LOWORD(wp) == IDC_SIG_TEXT_EDIT) {
 			InvalidateRect(self->sigFontList_, nullptr, TRUE);
 			self->sigUpdateEnabled();
+			return 0;
+		}
+		if (LOWORD(wp) == IDC_STRIKE_SHAPE) {
+			if (HIWORD(wp) == CBN_SELCHANGE && self->canvas_) {
+				int sel = static_cast<int>(SendMessageW(self->strikeShapeCombo_, CB_GETCURSEL, 0, 0));
+				if (sel >= 0 && sel < kStrikeShapeCount) self->canvas_->setStrikeShape(sel);
+				SetFocus(self->canvas_->hwnd()); // so Delete / arrow keys go to the page, not the combo
+			}
 			return 0;
 		}
 		// onCommand only takes the id (see below), so the case-converter

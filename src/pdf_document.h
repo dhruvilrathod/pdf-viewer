@@ -89,6 +89,27 @@ struct TextRun {
 struct OcrWordPt { std::wstring text; PageRectPt rect; };
 struct OcrLinePt { std::vector<OcrWordPt> words; PageRectPt rect; };
 
+// Strike-out line designs, all drawn inside the annotation's box (page space,
+// y down). The shape is stored in the annotation, so a resize or reopen
+// redraws the same design; Horizontal/Vertical add or remove rows/columns as
+// the box grows or shrinks.
+enum StrikeShape {
+	kStrikeInvertedZ = 0,  // top, diagonal top-left -> bottom-right, bottom
+	kStrikeZ,              // top, diagonal top-right -> bottom-left, bottom
+	kStrikeStraight,       // one horizontal line through the middle
+	kStrikeLine,           // single diagonal, top-left -> bottom-right
+	kStrikeLineUp,         // single diagonal, bottom-left -> top-right
+	kStrikeHorizontal,     // evenly spaced horizontal lines
+	kStrikeVertical,       // evenly spaced vertical lines
+	kStrikeShapeCount
+};
+constexpr float kStrikeGapPt = 14.0f;                 // target spacing of Horizontal/Vertical lines
+constexpr unsigned long kStrikeKeepColor = 0xFFFFFFFFul; // restyleStrike: leave colour unchanged
+struct StrikeSeg { float x0, y0, x1, y1; };           // relative to the box's top-left
+// The line segments of `shape` in a w x h box drawn with width lw. Shared by
+// the appearance writer, hit-testing and the live preview in the UI.
+std::vector<StrikeSeg> StrikeSegments(int shape, float w, float h, float lw);
+
 // An existing markup annotation (free text, highlight, ink, ...) found under
 // a point, for click-to-edit / delete support.
 // Stamp covers image stamps -- in practice the Sign tool's placed
@@ -104,6 +125,9 @@ struct AnnotInfo {
 	unsigned long color = 0; // 0xRRGGBB
 	float fontSize = 12.0f;  // FreeText only
 	std::string font;        // FreeText only, e.g. "Helv"
+	bool strike = false;     // Stamp only: strike-out lines -- see addStrikeLines
+	int strikeShape = 0;     // StrikeShape, when strike
+	float strikeWidth = 0.0f; // pt, when strike
 };
 
 // A hyperlink on a page (from the PDF's link annotations): an external URL /
@@ -226,6 +250,13 @@ public:
 	// marks the document dirty on success. color is 0xRRGGBB (COLORREF-style).
 	bool addHighlight(int page, const std::vector<PageRectPt>& quads,
 		unsigned long color, float opacity, std::string& err);
+	// Strike-out lines of the given StrikeShape filling rect: a
+	// Stamp annotation that can be moved/resized like a signature (setAnnotRect
+	// redraws it at the new size, keeping the line width).
+	bool addStrikeLines(int page, PageRectPt rect, unsigned long color, float widthPt, int shape, std::string& err);
+	// Change design / colour / width of an existing strike-out, in place. shape <0,
+	// colour kStrikeKeepColor and width <=0 each mean "leave as is".
+	bool restyleStrike(int page, int annotIndex, int shape, unsigned long color, float widthPt, std::string& err);
 	bool addInk(int page, const std::vector<std::vector<PagePointF>>& strokes,
 		unsigned long color, float widthPt, std::string& err);
 	bool addTextBox(int page, PageRectPt rect, const std::string& utf8,
