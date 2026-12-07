@@ -3573,6 +3573,32 @@ bool PdfDocument::flattenAnnotationsToContent(std::string& err)
 	return true;
 }
 
+bool PdfDocument::convertToGrayscale(std::string& err)
+{
+	pdf_document* pdf = ctx_ && doc_ ? pdf_document_from_fz_document(ctx_, doc_) : nullptr;
+	if (!pdf) { err = "not a PDF"; return false; }
+	std::lock_guard<std::recursive_mutex> lock(mutex_);
+	bakeOcrLayer();
+
+	fz_try(ctx_) {
+		// MuPDF's recolour filter rewrites every colour operator, image and
+		// shading in a page's content streams AND its annotations' appearance
+		// streams to DeviceGray. Text stays text, so it is still selectable.
+		pdf_recolor_options opts = {};
+		opts.num_comp = 1;
+		int n = fz_count_pages(ctx_, doc_);
+		for (int i = 0; i < n; ++i) pdf_recolor_page(ctx_, pdf, i, &opts);
+		pdf_remove_output_intents(ctx_, pdf); // a colour intent would contradict the grey pages
+	}
+	fz_catch(ctx_) {
+		err = fz_caught_message(ctx_);
+		return false;
+	}
+	loadInfo();
+	dirty_ = true;
+	return true;
+}
+
 namespace {
 
 // Records, for each image we are tracking, the lowest resolution (pixels per

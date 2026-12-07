@@ -448,6 +448,10 @@ public:
 	// every baked annotation afterward, same as flattenToImages.
 	bool flattenAnnotationsToContent(std::string& err);
 
+	// Converts every page (content, images, shadings and annotation/form
+	// appearances) to grayscale. Text stays text, so it remains selectable.
+	bool convertToGrayscale(std::string& err);
+
 	// Recompresses images stored at a resolution well beyond their on-page
 	// display size (approximated as image-pixel-width vs. host-page-width;
 	// a given image is only ever assessed once even if it's used on several

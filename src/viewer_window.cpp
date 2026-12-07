@@ -1691,6 +1691,7 @@ private:
 	void doResizeToA4();
 	void doFlatten();
 	void doFlattenEdits();
+	void doGrayscale();
 	void doCompress();
 	void doMerge();
 	void doConvertToPdf();
@@ -11400,6 +11401,7 @@ void FrameWindow::onCommand(int id)
 	case IDM_TOOLS_FLATTEN: doFlatten(); break;
 	case IDM_TOOLS_FLATTEN_EDITS: doFlattenEdits(); break;
 	case IDM_TOOLS_COMPRESS: doCompress(); break;
+	case IDM_TOOLS_GRAYSCALE: doGrayscale(); break;
 	case IDM_TOOLS_SET_PASSWORD: showSetPasswordBar(true); break;
 	case IDM_TOOLS_CONVERT: doConvertToPdf(); break;
 	case IDM_TOOLS_WEBPDF: showWebPdfBar(true); break;
@@ -11559,6 +11561,7 @@ void FrameWindow::showToolsMenu()
 	// it -- "I'm done signing" rather than "flatten annotations").
 	AppendMenuW(m, MF_STRING, IDM_TOOLS_SIGN_LOCK, L"Finish && Lock (Make Read-Only)...");
 	AppendMenuW(m, MF_STRING, IDM_TOOLS_COMPRESS, L"Compress PDF");
+	AppendMenuW(m, MF_STRING, IDM_TOOLS_GRAYSCALE, L"Convert to Black && White (Keep Text Selectable)");
 	AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
 	AppendMenuW(m, MF_STRING, IDM_TOOLS_SET_PASSWORD, L"Set Password...");
 	AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
@@ -11617,6 +11620,22 @@ void FrameWindow::doFlattenEdits()
 	if (canvas_) canvas_->refreshAfterSave();
 	if (thumbs_) thumbs_->refreshAfterSave();
 	showOpResultBar(true, L" (flattened)");
+}
+
+void FrameWindow::doGrayscale()
+{
+	if (!doc_ || !doc_->isOpen() || !doc_->isPdf()) return;
+	if (canvas_) canvas_->flushPendingEdit();
+	std::string err;
+	if (!doc_->convertToGrayscale(err)) {
+		std::wstring wmsg(err.begin(), err.end());
+		MessageBoxW(hwnd_, wmsg.empty() ? L"Failed to convert the document." : wmsg.c_str(),
+			L"Convert to Black & White", MB_OK | MB_ICONERROR);
+		return;
+	}
+	if (canvas_) canvas_->refreshAfterSave();
+	if (thumbs_) thumbs_->refreshAfterSave();
+	showOpResultBar(true, L" (black and white)");
 }
 
 void FrameWindow::doCompress()
@@ -11870,7 +11889,11 @@ LRESULT CALLBACK FrameWindow::Proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 		if (!self->isDark_) break;
 		HDC dc = reinterpret_cast<HDC>(wp);
 		SetTextColor(dc, kDarkTheme.ctrlText);
-		SetBkMode(dc, TRANSPARENT);
+		// OPAQUE, not TRANSPARENT: a transparent label is re-drawn over its old
+		// pixels whenever it repaints without an erase, and ClearType text
+		// drawn on itself turns thick and smeared. Opaque repaints the cell.
+		SetBkColor(dc, kDarkTheme.ctrlBg);
+		SetBkMode(dc, OPAQUE);
 		return reinterpret_cast<LRESULT>(self->ctrlBgBrush_);
 	}
 	case WM_CTLCOLORBTN:
@@ -11881,7 +11904,8 @@ LRESULT CALLBACK FrameWindow::Proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 		// ordinary themed push buttons elsewhere in the app.
 		if (!self->isDark_) break;
 		SetTextColor(reinterpret_cast<HDC>(wp), kDarkTheme.ctrlText);
-		SetBkMode(reinterpret_cast<HDC>(wp), TRANSPARENT);
+		SetBkColor(reinterpret_cast<HDC>(wp), kDarkTheme.ctrlBg);
+		SetBkMode(reinterpret_cast<HDC>(wp), OPAQUE); // see WM_CTLCOLORSTATIC above
 		return reinterpret_cast<LRESULT>(self->ctrlBgBrush_);
 	case WM_COMMAND:
 		// Search-as-you-type: debounce edit changes so large docs stay smooth.

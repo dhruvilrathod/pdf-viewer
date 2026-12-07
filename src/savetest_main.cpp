@@ -1121,6 +1121,46 @@ int wmain(int argc, wchar_t** argv)
 		return failures == 0 ? 0 : 1;
 	}
 
+	// --graytest mode: Convert to Black & White turns colour content, images and
+	// annotation appearances grey while text stays text.
+	if (argc > 3 && wcscmp(argv[3], L"--graytest") == 0) {
+		PdfDocument doc; std::string e; bool npw = false;
+		if (!doc.open(input, e, npw)) { std::printf("open FAILED: %s\n", e.c_str()); return 2; }
+		int failures = 0;
+		auto check = [&](bool ok, const char* what) { std::printf("  [%s] %s\n", ok ? "ok" : "FAIL", what); if (!ok) ++failures; };
+		auto colourful = [](PdfDocument& d, int page) {
+			PageBitmap pb = d.renderPage(page, 1.0f);
+			HDC hdc = CreateCompatibleDC(nullptr);
+			HGDIOBJ old = SelectObject(hdc, pb.hbmp);
+			long n = 0;
+			for (int y = 0; y < pb.height; ++y)
+				for (int x = 0; x < pb.width; ++x) {
+					COLORREF c = GetPixel(hdc, x, y);
+					int mx = std::max({ (int)GetRValue(c), (int)GetGValue(c), (int)GetBValue(c) });
+					int mn = std::min({ (int)GetRValue(c), (int)GetGValue(c), (int)GetBValue(c) });
+					if (mx - mn > 12) ++n;
+				}
+			SelectObject(hdc, old); DeleteDC(hdc);
+			return n;
+		};
+		check(doc.addStrikeLines(0, { 100, 300, 400, 500 }, RGB(255, 0, 0), 3.0f, kStrikeInvertedZ, e), "add red strike-out (annotation appearance)");
+		long before = colourful(doc, 0);
+		size_t runsBefore = doc.textRuns(0).size();
+		std::printf("  coloured pixels before: %ld, text runs: %zu\n", before, runsBefore);
+		check(before > 200, "page has colour to remove");
+		check(doc.convertToGrayscale(e), "convertToGrayscale");
+		long after = colourful(doc, 0);
+		std::printf("  coloured pixels after: %ld\n", after);
+		check(after == 0, "no coloured pixels left");
+		check(doc.textRuns(0).size() == runsBefore && runsBefore > 0, "text is still text (same runs)");
+		check(doc.save(output, false, e), "save");
+		PdfDocument d2;
+		check(d2.open(output, e, npw), "reopen");
+		check(colourful(d2, 0) == 0, "still grey after save + reopen");
+		std::printf("\n--graytest failures: %d\n", failures);
+		return failures == 0 ? 0 : 1;
+	}
+
 	// --renderpng mode: renders page argv[4] (default 0) at 2x to <output>.
 	if (argc > 3 && wcscmp(argv[3], L"--renderpng") == 0) {
 		Gdiplus::GdiplusStartupInput gdipIn;

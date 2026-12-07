@@ -126,6 +126,7 @@
 #define IDM_TOOLS_RESIZE_A4    1214
 #define IDM_TOOLS_FLATTEN      1215
 #define IDM_TOOLS_COMPRESS     1216
+#define IDM_TOOLS_GRAYSCALE    1242  // Tools menu: convert the whole document to black & white (grayscale), text stays selectable
 #define IDM_VIEW_TOGGLETHEME   1217  // toolbar-only: flips light/dark and persists the choice
 #define IDM_TOOLS_SET_PASSWORD 1218
 #define IDM_EMPTY_SET_PASSWORD 1219  // empty-state "Set Password" tile: Open, then auto-show the set-password bar
