@@ -7759,7 +7759,7 @@ void FrameWindow::createChildren()
 		ti.uFlags = TTF_SUBCLASS;
 		ti.hwnd = tabStrip_;
 		ti.uId = 1;
-		ti.lpszText = const_cast<LPWSTR>(L"New tab");
+		ti.lpszText = const_cast<LPWSTR>(L"New tab (Ctrl+T)");
 		SendMessageW(newTabTip_, TTM_ADDTOOL, 0, reinterpret_cast<LPARAM>(&ti));
 	}
 
@@ -11463,6 +11463,7 @@ void FrameWindow::onCommand(int id)
 	case IDM_VIEW_THUMBS: toggleThumbs(); break;
 	case IDM_TAB_NEXT: cycleTab(+1); break;
 	case IDM_TAB_PREV: cycleTab(-1); break;
+	case IDM_TAB_NEW: switchToTab(newTab()); break;
 	case IDM_TAB_CLOSE: closeTab(activeTab_); break;
 	case IDM_TAB_REOPEN_LAST: reopenClosedTab(0); break;
 	case IDM_VIEW_ROTATE_CW: if (canvas_) canvas_->rotateView(90); break;

@@ -29,6 +29,7 @@
 #define IDM_TAB_MERGE_SELECTED  1026  // tab right-click menu, multi-selected group only: merge in selection order
 #define IDM_TAB_ZIP_SELECTED    1027  // tab right-click menu, multi-selected group only: zip the underlying files
 #define IDM_TAB_REOPEN_LAST     1028  // Ctrl+Shift+T / tab bar right-click: reopen the most recently closed tab
+#define IDM_TAB_NEW             1029  // Ctrl+T: new blank tab (same as the "+" button)
 
 #define IDM_EDIT_FIND        1040
 #define IDM_EDIT_FINDNEXT    1041
