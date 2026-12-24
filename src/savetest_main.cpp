@@ -1161,6 +1161,63 @@ int wmain(int argc, wchar_t** argv)
 		return failures == 0 ? 0 : 1;
 	}
 
+	// --a4rotatetest mode: Resize to A4 on pages turned with /Rotate must keep
+	// the shape they are DISPLAYED in, and annotations must stay on their text.
+	if (argc > 3 && wcscmp(argv[3], L"--a4rotatetest") == 0) {
+		int failures = 0;
+		auto check = [&](bool ok, const char* what) { std::printf("  [%s] %s\n", ok ? "ok" : "FAIL", what); if (!ok) ++failures; };
+		for (int rot : { 0, 90, 180, 270 }) {
+			std::printf("rotation %d\n", rot);
+			PdfDocument doc; std::string e; bool npw = false;
+			if (!doc.open(input, e, npw)) { std::printf("open FAILED: %s\n", e.c_str()); return 2; }
+			const int pg = 0;
+			// A highlight over one text run, added BEFORE rotating/resizing.
+			std::vector<TextRun> runs0 = doc.textRuns(pg);
+			size_t pick = runs0.size() / 3;
+			while (pick < runs0.size() && runs0[pick].text.size() < 4) ++pick;
+			if (pick >= runs0.size()) { std::printf("no text run\n"); return 2; }
+			const std::wstring needle = runs0[pick].text;
+			check(doc.addHighlight(pg, { runs0[pick].bbox }, RGB(255, 255, 0), 0.5f, e), "add highlight");
+			std::vector<PdfDocument::PagePlanEntry> plan;
+			for (int p = 0; p < doc.pageCount(); ++p) plan.push_back({ -1, p, p == pg ? rot : 0 });
+			check(doc.rebuildFromPages(plan, e), "rotate page 0");
+			PageSizePt shown = doc.pageSize(pg);
+			bool shownLandscape = shown.w > shown.h;
+			std::printf("  displayed before: %.0fx%.0f\n", shown.w, shown.h);
+			check(doc.resizeToA4(e), "resizeToA4");
+			PageSizePt after = doc.pageSize(pg);
+			std::printf("  displayed after: %.1fx%.1f\n", after.w, after.h);
+			bool isA4 = (std::fabs(after.w - 595.28f) < 1 && std::fabs(after.h - 841.89f) < 1) ||
+				(std::fabs(after.w - 841.89f) < 1 && std::fabs(after.h - 595.28f) < 1);
+			check(isA4, "page is A4");
+			check((after.w > after.h) == shownLandscape, "keeps the orientation it was displayed in");
+			// The highlight must still sit over the same words.
+			std::vector<TextRun> runs1 = doc.textRuns(pg);
+			const TextRun* run = nullptr;
+			for (const TextRun& r : runs1) if (r.text == needle) { run = &r; break; }
+			check(run != nullptr, "text run still found");
+			if (run) {
+				PageBitmap pb = doc.renderPage(pg, 1.0f);
+				HDC hdc = CreateCompatibleDC(nullptr);
+				HGDIOBJ old = SelectObject(hdc, pb.hbmp);
+				// Count highlight-coloured pixels inside the run's box (the page
+				// has other yellow elsewhere, so a whole-page measure proves nothing).
+				long cnt = 0, total = 0;
+				for (int y = std::max(0, (int)run->bbox.y0 - 2); y < std::min(pb.height, (int)run->bbox.y1 + 3); ++y)
+					for (int x = std::max(0, (int)run->bbox.x0 - 2); x < std::min(pb.width, (int)run->bbox.x1 + 3); ++x) {
+						COLORREF c = GetPixel(hdc, x, y);
+						++total;
+						if (GetRValue(c) > 200 && GetGValue(c) > 200 && GetBValue(c) < 190) ++cnt;
+					}
+				SelectObject(hdc, old); DeleteDC(hdc);
+				std::printf("  highlight pixels inside the text box: %ld of %ld\n", cnt, total);
+				check(total > 0 && cnt * 2 > total, "highlight still over its text");
+			}
+		}
+		std::printf("\n--a4rotatetest failures: %d\n", failures);
+		return failures == 0 ? 0 : 1;
+	}
+
 	// --renderpng mode: renders page argv[4] (default 0) at 2x to <output>.
 	if (argc > 3 && wcscmp(argv[3], L"--renderpng") == 0) {
 		Gdiplus::GdiplusStartupInput gdipIn;

@@ -3150,24 +3150,30 @@ fz_buffer* loadPageContentBytes(fz_context* ctx, pdf_obj* page_ref)
 	return buf;
 }
 
-// Transforms every annotation on an already-loaded page by `m`: quad points
-// (Highlight's actual visual shape) and the rect, then asks MuPDF to
-// regenerate the appearance stream from the updated model data. Best-effort
-// -- a single annotation failing to update doesn't abort the page.
-void transformPageAnnotations(fz_context* ctx, pdf_page* pg, fz_matrix m)
+// Transforms every annotation on a page by `m`, directly in the page's own
+// (unrotated, y-up) PDF space -- the same space the page content is moved in --
+// by rewriting /Rect and /QuadPoints. Their appearance streams map their /BBox
+// onto /Rect, so they follow for free. Going through MuPDF's page-space
+// accessors instead would mix the display (rotated, y-down) space with the
+// PDF one and misplace annotations on rotated pages.
+void transformPageAnnotations(fz_context* ctx, pdf_obj* page_ref, fz_matrix m)
 {
-	for (pdf_annot* a = pdf_first_annot(ctx, pg); a; a = pdf_next_annot(ctx, a)) {
+	pdf_obj* annots = pdf_dict_get(ctx, page_ref, PDF_NAME(Annots));
+	int n = pdf_is_array(ctx, annots) ? pdf_array_len(ctx, annots) : 0;
+	for (int i = 0; i < n; ++i) {
 		fz_try(ctx) {
-			int qn = pdf_annot_quad_point_count(ctx, a);
-			if (qn > 0) {
-				std::vector<fz_quad> quads(qn);
-				for (int i = 0; i < qn; ++i) quads[i] = fz_transform_quad(pdf_annot_quad_point(ctx, a, i), m);
-				pdf_clear_annot_quad_points(ctx, a);
-				for (auto& q : quads) pdf_add_annot_quad_point(ctx, a, q);
+			pdf_obj* a = pdf_array_get(ctx, annots, i);
+			if (pdf_is_dict(ctx, a)) {
+				if (pdf_obj* rect = pdf_dict_get(ctx, a, PDF_NAME(Rect)); pdf_is_array(ctx, rect))
+					pdf_dict_put_rect(ctx, a, PDF_NAME(Rect), fz_transform_rect(pdf_to_rect(ctx, rect), m));
+				pdf_obj* qp = pdf_dict_get(ctx, a, PDF_NAME(QuadPoints));
+				int qn = pdf_is_array(ctx, qp) ? pdf_array_len(ctx, qp) : 0;
+				for (int k = 0; k + 1 < qn; k += 2) {
+					fz_point p = fz_transform_point(fz_make_point(pdf_array_get_real(ctx, qp, k), pdf_array_get_real(ctx, qp, k + 1)), m);
+					pdf_array_put_drop(ctx, qp, k, pdf_new_real(ctx, p.x));
+					pdf_array_put_drop(ctx, qp, k + 1, pdf_new_real(ctx, p.y));
+				}
 			}
-			fz_rect r = fz_transform_rect(pdf_bound_annot(ctx, a), m);
-			pdf_set_annot_rect(ctx, a, r);
-			pdf_update_annot(ctx, a);
 		}
 		fz_catch(ctx) {
 			// best-effort: leave this annotation as-is and continue with others
@@ -3190,22 +3196,36 @@ bool PdfDocument::resizeToA4(std::string& err)
 		for (int i = 0; i < n; ++i) {
 			pdf_page* pg = pdf_load_page(ctx_, pdf, i);
 			fz_try(ctx_) {
-				fz_rect bound = fz_bound_page(ctx_, reinterpret_cast<fz_page*>(pg));
+				// Work in the page's own UNROTATED user space (what /MediaBox and
+				// the content stream are written in), not the rotated shape the
+				// viewer shows. A page turned with /Rotate 90 or 270 is displayed
+				// with width and height swapped; measuring that and then writing
+				// it into /MediaBox while /Rotate stays put turns the result
+				// sideways again (a portrait page came out landscape).
+				pdf_obj* page_ref = pdf_lookup_page_obj(ctx_, pdf, i);
+				fz_rect bound; fz_matrix pageCtm;
+				pdf_page_transform(ctx_, pg, &bound, &pageCtm); // bound = unrotated box, PDF space
+				pdf_obj* rotObj = pdf_dict_get_inheritable(ctx_, page_ref, PDF_NAME(Rotate));
+				int rot = rotObj ? ((pdf_to_int(ctx_, rotObj) % 360) + 360) % 360 : 0;
+				const bool sideways = rot == 90 || rot == 270;
 				float srcW = bound.x1 - bound.x0, srcH = bound.y1 - bound.y0;
 				if (srcW > 0 && srcH > 0) {
-					// Landscape A4 for pages already wider than tall, so we're
-					// not forcing a near-90-degree-rotated document into a
-					// portrait box with huge margins.
-					bool landscape = srcW > srcH;
-					float targetW = landscape ? kA4H : kA4W;
-					float targetH = landscape ? kA4W : kA4H;
+					// Landscape A4 for pages DISPLAYED wider than tall, so we're
+					// not forcing a landscape document into a portrait box with
+					// huge margins.
+					const float dispW = sideways ? srcH : srcW, dispH = sideways ? srcW : srcH;
+					bool landscape = dispW > dispH;
+					float shownW = landscape ? kA4H : kA4W;  // A4 as displayed
+					float shownH = landscape ? kA4W : kA4H;
+					// ...and the same A4 sheet expressed in unrotated space.
+					float targetW = sideways ? shownH : shownW;
+					float targetH = sideways ? shownW : shownH;
 					float scale = std::min(targetW / srcW, targetH / srcH);
 					float tx = (targetW - srcW * scale) / 2.0f;
 					float ty = (targetH - srcH * scale) / 2.0f;
 					fz_matrix m = fz_concat(fz_translate(-bound.x0, -bound.y0), fz_scale(scale, scale));
 					m = fz_concat(m, fz_translate(tx, ty));
 
-					pdf_obj* page_ref = pdf_lookup_page_obj(ctx_, pdf, i);
 					pdf_obj* origRes = pdf_dict_get_inheritable(ctx_, page_ref, PDF_NAME(Resources));
 					fz_buffer* content = loadPageContentBytes(ctx_, page_ref);
 
@@ -3242,7 +3262,7 @@ bool PdfDocument::resizeToA4(std::string& err)
 					pdf_dict_del(ctx_, page_ref, PDF_NAME(TrimBox));
 					pdf_dict_del(ctx_, page_ref, PDF_NAME(ArtBox));
 
-					transformPageAnnotations(ctx_, pg, m);
+					transformPageAnnotations(ctx_, page_ref, m);
 				}
 			}
 			fz_always(ctx_) { fz_drop_page(ctx_, reinterpret_cast<fz_page*>(pg)); }
